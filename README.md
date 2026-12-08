@@ -1,182 +1,114 @@
-# monarr-bt
+# `monarr-bt`
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](#default-security--compliance-guarantees)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](#security--compliance-guarantees)
 
-**A memory-safe, BEP-27 fail-closed, high-throughput BitTorrent engine written from first principles in 100% Safe Rust (`#![forbid(unsafe_code)]`).**
-
----
-
-## Table of Contents
-
-1. [What `monarr-bt` Is](#what-monarr-bt-is)
-2. [What It Is For](#what-it-is-for)
-3. [Why It Is Superior](#why-it-is-superior)
-4. [What It Is NOT](#what-it-is-not)
-5. [Default Security & Compliance Guarantees (Software-Locked)](#default-security--compliance-guarantees)
-6. [How to Use It (CLI & Rust Library)](#how-to-use-it)
-7. [Private Tracker Whitelist Pitch Summary](#private-tracker-whitelist-pitch-summary)
-8. [Verification & Audit Commands](#verification--audit-commands)
-9. [License](#license)
+**A memory-safe, BEP-27 fail-closed, pure-Rust standalone BitTorrent engine, daemon, MCP server, and qBittorrent WebAPI v2 compatibility shim (`#![forbid(unsafe_code)]`, `v0.2.0` GA).**
 
 ---
 
 ## What `monarr-bt` Is
 
-`monarr-bt` is a standalone, single-binary Rust BitTorrent engine and async library (`monarr_bt`) engineered for private-tracker compliance, predictable multi-gigabit NAS/seedbox throughput, and ultra-low memory overhead. It originated as the native BitTorrent core of the Monarr media automation suite and has been extracted as an independent, self-contained crate with zero external C/C++ BitTorrent runtime dependencies (no `libtorrent-rasterbar`, no OpenSSL, no unsafe FFI).
+`monarr-bt` is an independent, single-binary Rust BitTorrent engine and daemon (`Monarr/0.2.0` / `-MN0200-`) engineered from first principles for private-tracker protocol discipline, predictable multi-gigabit NAS/seedbox throughput, and tight container memory bounds (`< 256 MiB` RSS). It contains zero C/C++ BitTorrent runtime dependencies (no `libtorrent-rasterbar`, no OpenSSL, no `unsafe` Rust, no Node.js).
 
-Key protocol capabilities:
-- **Wire & Transport:** TCP + pure-Rust **uTP (BEP-29)** with **LEDBAT** congestion control and bounded 8 MiB buffer budgets, plus **MSE/PE encryption** (Diffie-Hellman U768 + RC4 drop-1024).
-- **Metainfo & Integrity:** **BitTorrent v1 (SHA-1)**, **BitTorrent v2 / hybrid (BEP-52 SHA-256 Merkle piece layers & block proofs)**, **BEP-9 (`ut_metadata`)**, **BEP-10 extension protocol**, sequential & first/last-piece prioritization, and per-file priorities (`DoNotDownload` / `Normal` / `High` / `Maximum`) with boundary-piece partfile spillover (`0o600`/`0o700`) and zero unrequested file preallocation.
-- **Public Swarm Discovery (Compile-Time Removable):** BEP-5 DHT, BEP-11 PEX, and BEP-14 LSD gated behind both runtime BEP-27 checks **and** a Cargo feature (`bt-public-discovery`) that can be compiled out completely for strict private-only builds.
-- **Tracker Protocol & Queuing:** HTTP(S) (`rustls` + `webpki-roots`) and UDP (BEP-15) tracker announces with persistent session keys, exact verified-byte accounting, queue limits, categories, tags, and share-ratio/seed-time evaluation.
-- **Zero-Content Storage & Admission Control:** Embedded SQLite (`WAL` + `PRAGMA locking_mode = EXCLUSIVE`, preventing `.db-shm` multi-process corruption), container RSS awareness, and bounded concurrency permits for disk verification.
-
----
-
-## What It Is For
-
-- **Private-tracker seeding and high-reliability Linux/NAS automation** where a single DHT/PEX/LSD leak, premature `completed` announce, or bloated byte counter can cost a user's account.
-- **Memory-constrained containers and NAS hardware** (runs comfortably well below a strict 256 MiB container memory ceiling, with bounded disk/uTP/piece buffers and lock-free atomic telemetry).
-- **Embedders building Rust infrastructure** who want a modern `TransferBackend` / `NativeBtEngine` trait implementation without wrapping C++ `libtorrent` across `unsafe` FFI boundaries.
-- **Tracker staff & protocol auditors** who want to inspect every line of announce, BEP-27, identity, and piece-accounting logic—and verify invariants offline via deterministic integration tests (`tests/swarm_conformance.rs`).
-
----
-
-## Why It Is Superior
-
-1. **Structural Memory Safety (`#![forbid(unsafe_code)]`)**: Legacy C++ engines handle untrusted peer wire frames, bencode dictionaries, and DHT packets inside native pointers. `monarr-bt` compiles with `unsafe_code = "forbid"` at the crate and lint level—eliminating buffer overflows, use-after-free, and peer-triggered heap corruption across the entire BitTorrent parser and wire stack (using `rustls` rather than OpenSSL).
-2. **Protocol Compliance Is Enforced by Code, Not Checkboxes**: Most clients treat DHT/PEX/LSD, tracker `key=`, `min_interval`, and `User-Agent`/`Peer-ID` as soft preferences that third-party scripts or toggles can bypass. `monarr-bt` hard-locks those invariants inside constructors, protocol state machines, and swarm policy resolvers.
-3. **Closed-Loop Performance Optimization**: Built-in **EFT straggler preemption**, pipeline depth clamping, slow-peer turnover eviction, and bounded disk write workers prevent a single stalled peer from bottlenecking piece completion on heterogeneous arrays—while keeping memory bounded under container cgroup limits.
-4. **First-Class BEP-52 (BitTorrent v2) & Safe Partial File Selection**: Native SHA-256 Merkle block proofs plus boundary partfile storage mean marking files `DoNotDownload` never preallocates unwanted sibling files and never corrupts shared boundary pieces.
-5. **13-Check Live Self-Audit (`BtComplianceAuditReport`)**: Every engine snapshot evaluates 13 real-time compliance invariants (identity immutability, BEP-27 isolation, DHT socket closure under strict mode, verified-only download bytes, at-most-once `completed`, `0o600` resume/partfile permissions, zero uTP/DHT crosstalk) and logs violations to `0o600` rotated security logs.
-
----
+Key capabilities:
+- **Wire & Transport:** TCP + pure-Rust **uTP (BEP-29)** with **LEDBAT** congestion control and bounded buffer budgets, **MSE/PE encryption** (Diffie-Hellman U768 offloaded onto bounded concurrency + RC4 drop-1024), optional SOCKS5 tunneling (`socks5h://`), VPN interface kill-switch binding (`SO_BINDTODEVICE`/`IP_BOUND_IF` with cached `ifindex` resolution), and opt-in UPnP IGD / NAT-PMP port mapping.
+- **Metainfo & Integrity:** **BitTorrent v1 (SHA-1)**, **BitTorrent v2 / hybrid (BEP-52 SHA-256 Merkle piece layers & block proofs)**, sequential & first/last-piece prioritization, and per-file priorities (`DoNotDownload` / `Normal` / `High` / `Maximal`) with `0o600`/`0o700` boundary-piece partfile spillover and zero unrequested file preallocation.
+- **Compile-Time Private-Only Posture (`default = []`):** All public swarm discovery (`crates/monarr-bt/src/public_discovery/`: BEP-5/32/42 DHT, BEP-11 PEX, BEP-14 LSD, BEP-9 `ut_metadata`, BEP-19 WebSeeds) is **compiled out by default** (`monarr_bt::PUBLIC_DISCOVERY_COMPILED == false`).
+- **Embedded MCP Control Plane (`stdio` & HTTP `POST /mcp`):** Least-privilege `["core", "bt", "transfers"]` toolsets (33 tools, 7 resources, 4 prompts) with untrusted-data fencing, two-phase `confirm_token` previews, and persistent SQLite audit logging.
+- **Optional qBittorrent WebAPI v2 Compatibility (`[qbit]`):** Drop-in `/api/v2/*` endpoint (disabled by default) for Sonarr, Radarr, cross-seed, and automation tooling.
+- **Optional Remote-Only CAPMail v0.1 (`[capmail]`):** Scoped `cap1.` capability tokens, `0o600` Ed25519 key custody, EventBus operational alerting, and out-of-band HITL approval for remote seedboxes (hard-disabled on `deployment_mode = "local"`).
+- **Safe Storage & Exclusive SQLite:** `PRAGMA locking_mode = EXCLUSIVE` + `WAL` + `synchronous = FULL` (no `-shm`), plus TOCTOU-safe FD-relative `openat(O_NOFOLLOW)`/`unlinkat` hardlink-preserving file deletion.
 
 ## What It Is NOT
 
-To avoid any ambiguity for operators or tracker staff:
-
-- **Not a ratio-spoofing, fake-upload, or tracker-bypass tool.** There are no ghost-leech modes, no fake `uploaded` multipliers, and no `Peer-ID` / `User-Agent` spoofing options.
-- **Not a general-purpose desktop GUI app.** `monarr-bt` is a headless daemon, Rust library, and CLI (`init-config`, `inspect`, `audit`, `serve`).
-- **Not automatically whitelisted on strict private trackers.** New client engines must earn staff review and approval on private trackers. Because `monarr-bt` includes configurable fail-closed `strict_whitelist_domains` enforcement, operators cannot accidentally announce to restricted private trackers until explicitly configured/approved.
-- **Not a media organizer, indexer scraper, or RSS racer.** Those responsibilities live cleanly outside the BitTorrent protocol engine.
+- **Not a ratio cheat or client spoofer:** Wire identity (`Monarr/0.2.0`, `-MN0200-`) is compile-time locked to `CARGO_PKG_VERSION`; third-party prefixes (`-qB`, `-TR`, `-UT`) fail closed at startup.
+- **Not a media organizer or `*arr` suite:** `monarr-bt` is a standalone BitTorrent engine/daemon with zero media, Plex, LiveTV, or indexer dependencies.
 
 ---
 
-## Default Security & Compliance Guarantees
+## Security & Compliance Guarantees
 
-In `monarr-bt`, compliance bugs and tracker rule violations are prevented by architecture—either **the offending functionality does not exist**, **forbidden protocol handlers drop frames unconditionally**, or **overrides are software-locked in Rust code** so they cannot be misused without modifying and recompiling source:
-
-| Threat / Tracker Rule Violation | How `monarr-bt` Prevents It in Code | Code Citation |
-| :--- | :--- | :--- |
-| **Client Spoofing (`-qB...` / `-TR...`)** | Peer-ID generator rejects everything except `-MN[0-9]{4}-`; HTTP `User-Agent` validator rejects everything except `Monarr/<major>.<minor>.<patch>`. | [`src/policy.rs`](src/policy.rs) (`generate_honest_peer_id`, `validate_honest_user_agent`) |
-| **DHT / PEX / LSD Leak on `private=1` Torrents** | `allow_private_override` is a logged **no-op**. When `meta.is_private == true`, `SwarmPolicy` hard-locks `dht=false`, `pex=false`, `lsd=false`, `bep10=false`, `metadata_exchange=false`, `webseed=false`, and `allow_fallback_trackers=false`. | [`src/policy.rs`](src/policy.rs) (`SwarmPolicy::derive_with_strict`) |
-| **Wire-Level BEP-9 / BEP-10 Bypass Attempts** | Incoming/outbound BEP-10 extended handshakes and BEP-9 `ut_metadata` frames are dropped unconditionally when disabled or private (`bep10_private_drops`, `bep9_private_drops`). | [`src/swarm.rs`](src/swarm.rs), [`src/telemetry.rs`](src/telemetry.rs) |
-| **Eliminating DHT at Compile Time** | Compiling with `--no-default-features` strips `src/dht.rs` and every DHT socket/KRPC code path from the binary completely. | [`Cargo.toml`](Cargo.toml), [`src/lib.rs`](src/lib.rs) |
-| **uTP / DHT UDP Socket Crosstalk** | Under `AlwaysStrict` private mode, the DHT UDP socket stays closed and non-uTP KRPC datagrams on uTP sockets are dropped (`utp_dht_crosstalk_blocked`). | [`src/utp.rs`](src/utp.rs), [`src/dht.rs`](src/dht.rs) |
-| **Inflated or Unverified `downloaded=` Announce Stats** | Announce `downloaded` counts strictly **hash-verified** bytes (never raw wire RX/duplicates); `uploaded` counts strictly flushed socket TX bytes. | [`src/tracker.rs`](src/tracker.rs), [`src/swarm.rs`](src/swarm.rs) |
-| **Duplicate `completed` or Missing `stopped` Announces** | `completed` transitions cleanly under atomic state guard at most once per transfer lifetime; graceful shutdown enforces bounded `event=stopped` announces to all active trackers. | [`src/tracker.rs`](src/tracker.rs), [`src/lib.rs`](src/lib.rs) |
-| **Strict `min_interval` & Session Key Stability** | Per-torrent 32-bit hex `key=` persists across restarts in compact fastresume; minimum announce intervals and exponential backoff are enforced (only `started`/`completed`/`stopped` bypass wait gates). | [`src/tracker.rs`](src/tracker.rs), [`src/resume.rs`](src/resume.rs) |
-| **Partial-Pack & Multi-Torrent Abuse (`10%–99%` Stalling Guard)** | Enforces strict boundary checks & fail-closed interlocks against misconfigured private-tracker operations. | [`src/lib.rs`](src/lib.rs), [`src/policy.rs`](src/policy.rs) |
-| **Passkey / Secret Leaks in Logs & Telemetry** | All tracker URLs pass through `redact_url_secrets()` masking passkeys, authkeys, tokens, and userinfo before logging or event emission; resume/state/telemetry files enforce `0o700`/`0o600` Unix permissions. | [`src/core_types.rs`](src/core_types.rs), [`src/telemetry.rs`](src/telemetry.rs) |
-| **Path Traversal & Inode Corruption (`nlink > 1`)** | `.torrent` file paths reject `..`, root prefixes, NUL bytes, and Windows separators; `DeletePolicy::SafeHardlink` refuses unlinking shared hardlinks. | [`src/metainfo.rs`](src/metainfo.rs), [`src/storage.rs`](src/storage.rs) |
-| **Memory-Safety Exploits via Peer/Bencode Parsing** | Workspace-enforced `#![forbid(unsafe_code)]`; TLS uses pure-Rust `rustls`; bounded decode limits on bencode, piece bitfields, and uTP queues. | [`src/lib.rs`](src/lib.rs), [`src/bencode.rs`](src/bencode.rs) |
+- **`#![forbid(unsafe_code)]`** enforced workspace-wide via `[workspace.lints.rust] unsafe_code = "forbid"`.
+- **BEP-27 `private=1` Fail-Closed Isolation:** `allow_private_override` is a software-locked no-op; public discovery is absent from default release binaries (`PUBLIC_DISCOVERY_COMPILED == false`).
+- **Strict-Whitelist Interlock:** Strict-whitelist tracker domains are blocked by default unless explicitly approved by staff; BTN domains (`broadcasthe.net`, `landof.tv`) are immutably blocked at all layers.
+- **Verified-Only Byte Accounting:** `downloaded=` increments strictly on SHA-1/SHA-256 verified pieces; `uploaded=` counts flushed wire bytes; at-most-once `event=completed`; graceful `event=stopped` with `numwant=0` on shutdown.
 
 ---
 
-## How to Use It
-
-### Build from Source
+## Operator Quickstart
 
 ```bash
-# Default build (public discovery support gated behind BEP-27 private=1 checks)
-cargo build --release
+# 1. Initialize 0700 state directory + 0600 monarr-bt.toml with random 64-hex [mcp].auth_token
+monarr-bt init --dir ./monarr-bt-data
 
-# Private-tracker hardened build (strips DHT module & UDP KRPC completely at compile time)
-cargo build --release --no-default-features
+# Optional: initialize for a remote seedbox (required to enable [capmail]) or with [qbit] enabled
+monarr-bt init --dir ./monarr-bt-data --qbit --remote
+
+# 2. Validate configuration & security boundaries
+monarr-bt verify-config --config ./monarr-bt-data/monarr-bt.toml
+
+# 3. Offline compliance audit & .torrent inspection (no running daemon required)
+monarr-bt audit
+monarr-bt inspect ./example.torrent
+
+# 4. Run daemon (HTTP status/metrics/doctor + Streamable HTTP /mcp + optional [qbit])
+monarr-bt serve --config ./monarr-bt-data/monarr-bt.toml
+
+# 5. Query live daemon health or bridge stdio MCP to a running daemon
+monarr-bt status --config ./monarr-bt-data/monarr-bt.toml
+monarr-bt doctor --config ./monarr-bt-data/monarr-bt.toml
+monarr-bt mcp --config ./monarr-bt-data/monarr-bt.toml --connect http://127.0.0.1:8790
 ```
 
-### CLI Usage
-
-```bash
-# 1. Generate a safe-by-default configuration (private_tracker_mode = "always_strict")
-monarr-bt init-config --output monarr-bt.toml
-
-# 2. Inspect a .torrent file (shows infohash, BEP-27 private=1 flag, files, and derived SwarmPolicy)
-monarr-bt inspect /path/to/release.torrent
-
-# 3. Run the 13-check self-audit and verify client identity (-MN0100- / Monarr/0.1.0)
-monarr-bt audit --config monarr-bt.toml
-
-# 4. Run the standalone daemon (Ctrl-C dispatches bounded event=stopped announces)
-monarr-bt serve --config monarr-bt.toml
-```
-
-### Rust Library Usage
-
-```rust,no_run
-use monarr_bt::core_types::{BtNativeConfig, EventBus, PrivateTrackerMode};
-use monarr_bt::db::Database;
-use monarr_bt::storage::StorageEngine;
-use monarr_bt::NativeBtEngine;
-use std::path::Path;
-
-#[tokio::main]
-async fn main() -> monarr_bt::core_types::Result<()> {
-    let mut cfg = BtNativeConfig::default();
-    cfg.private_tracker_mode = PrivateTrackerMode::AlwaysStrict;
-    cfg.listen_addr = "0.0.0.0:6881".to_string();
-
-    let db = Database::open(Path::new("./bt-data/monarr-bt.db"))?;
-    let storage = StorageEngine::new(db.clone());
-    let events = EventBus::new();
-
-    let engine = NativeBtEngine::new(cfg, db, storage, events)?;
-    let audit = engine.compliance_audit().await;
-    assert!(audit.overall_compliant);
-    Ok(())
-}
-```
+### Docker & systemd Deployment
+- Hardened static musl container (`alpine:3.21`, non-root `1000:1000`, `read_only: true`, `cap_drop: [ALL]`, `256m` memory cap): [`deploy/Dockerfile`](deploy/Dockerfile) & [`deploy/docker-compose.yml`](deploy/docker-compose.yml)
+- Hardened systemd unit: [`deploy/monarr-bt.service`](deploy/monarr-bt.service)
+- Full annotated configuration reference: [`deploy/monarr-bt.example.toml`](deploy/monarr-bt.example.toml)
 
 ---
 
-## Private Tracker Whitelist Pitch Summary
+## Workspace Architecture
 
-For tracker administrators evaluating `Monarr/0.1.0` (`-MN0100-`), see the dedicated technical review packet in **[`TRACKER_WHITELIST_PITCH.md`](TRACKER_WHITELIST_PITCH.md)**.
-
-Highlights for staff review:
-- **Deterministic Identity:** Azureus-style Peer-ID `-MN0100-<12 random base62>` (`^-MN\d{4}-`) and HTTP `User-Agent: Monarr/0.1.0` (`^Monarr/\d+\.\d+\.\d+$`), impossible to spoof without recompiling.
-- **Zero-Trust Protocol Isolation:** BEP-27 `private=1` and `--no-default-features` guarantee no DHT/PEX/LSD/BEP-9/BEP-10 leakage—not even via misconfigured flags (`allow_private_override` is ignored with a warning).
-- **Exact Tracker Accounting:** Verified-piece-only `downloaded`, flushed-byte `uploaded`, at-most-once `completed`, persistent `key=`, and guaranteed shutdown `stopped`.
-- **Reproducible Proof:** Run `cargo test --test swarm_conformance` to test every tracker/swarm invariant against a live loopback HTTP+wire harness.
+| Crate | Purpose |
+| :--- | :--- |
+| [`crates/monarr-bt-core`](crates/monarr-bt-core) | Pure types, error model, config (`BtNativeConfig`, `McpConfig`), `EventBus`, SSRF `net` guards, tracker `policy`, and secret redaction |
+| [`crates/monarr-bt-runtime`](crates/monarr-bt-runtime) | Exclusive-WAL SQLite actor (`Database`), TOCTOU-safe hardlink-aware `StorageEngine`, cgroup `ContainerMemoryBudget`, `SharedAdmissionController`, `ModuleRegistry`, and `ControlPlane` |
+| [`crates/monarr-metainfo`](crates/monarr-metainfo) | BitTorrent v1/v2/hybrid bencode, BEP-52 Merkle tree, and path-safe metainfo parser |
+| [`crates/monarr-bt`](crates/monarr-bt) | Core pure-Rust BitTorrent engine (`default = []`; opt-in `bt-public-discovery`, `bt-chaos-hooks`) |
+| [`crates/monarr-qbit-compat`](crates/monarr-qbit-compat) | Optional qBittorrent WebAPI v2 compatibility server |
+| [`crates/monarr-capmail`](crates/monarr-capmail) | Optional remote-only CAPMail v0.1 capability auth & out-of-band HITL approval protocol |
+| [`crates/monarr-bt-mcp`](crates/monarr-bt-mcp) | Trimmed MCP JSON-RPC 2.0 server (`core`, `bt`, `transfers` toolsets) |
+| [`bin/monarr-bt`](bin/monarr-bt) | Standalone `monarr-bt` binary (`monarr-bt-cli`) |
 
 ---
 
 ## Verification & Audit Commands
 
 ```bash
-# Compile with all public discovery code compiled in
-cargo check --all-targets
+# Formatting & lints (default private-only + all-features quarantine)
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p monarr-bt --all-features --all-targets -- -D warnings
 
-# Compile private-only hardened build (zero DHT code compiled)
-cargo check --no-default-features --all-targets
+# Full test suite + private-tracker release gate
+cargo test --locked --workspace
+cargo test --locked -p monarr-bt --test private_tracker_release_gate
 
-# Run full unit + live loopback tracker/swarm conformance test suite
-cargo test -- --test-threads=4
-
-# Confirm zero unsafe Rust code anywhere in source or tests
-! grep -rnE 'unsafe\s*(\{|fn\b|impl\b|trait\b)' src/ tests/
+# Live isolated 3-way Docker interop lab (qBittorrent <-> monarr-bt <-> Transmission + PCAP oracle)
+bash scripts/bt_interop_lab/run_interop.sh
 ```
 
----
+## Documentation
+
+- [`docs/README.md`](docs/README.md) — Detailed operator & MCP manual
+- [`docs/TRACKER_COMPLIANCE.md`](docs/TRACKER_COMPLIANCE.md) — Private-tracker staff compliance dossier (`Monarr/0.2.0` / `-MN0200-`)
+- [`docs/WHITELIST_AUDIT.md`](docs/WHITELIST_AUDIT.md) — Whitelist audit specification
+- [`TRACKER_WHITELIST_PITCH.md`](TRACKER_WHITELIST_PITCH.md) — Concise tracker staff whitelisting summary
+- [`docs/MCP_AGENT_GUIDE.md`](docs/MCP_AGENT_GUIDE.md) — MCP agent security & workflow handbook
+- [`SECURITY.md`](SECURITY.md) — Vulnerability disclosure & security boundaries
 
 ## License
 
-Licensed under either of:
-
-- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
-- MIT License ([`LICENSE-MIT`](LICENSE-MIT))
-
-at your option.
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

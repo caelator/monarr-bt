@@ -1,81 +1,70 @@
-# Private Tracker Whitelisting Technical Dossier — `monarr-bt` (`Monarr/0.1.0`)
+# Private Tracker Whitelisting Technical Dossier — `monarr-bt` (`Monarr/0.2.0`)
 
-This document provides private tracker staff, developers, and protocol auditors with exact client fingerprints, protocol guarantees, source citations, and reproducible test commands to evaluate **`monarr-bt`** for client whitelisting.
+This document provides private tracker staff, developers, and protocol auditors with exact client fingerprints, compile-time and runtime protocol guarantees, source citations, and reproducible test commands to evaluate **`monarr-bt` (`v0.2.0` GA)** for client whitelisting.
+
+For the full BEP matrix, announce state machine diagram, and Docker interop PCAP evidence, see [`docs/TRACKER_COMPLIANCE.md`](docs/TRACKER_COMPLIANCE.md) and [`docs/WHITELIST_AUDIT.md`](docs/WHITELIST_AUDIT.md).
 
 ---
 
 ## 1. Exact Client Identification Fingerprints
 
-Every build of `monarr-bt` enforces immutable client identifiers at construction time; spoofed Peer-IDs or User-Agents fail startup (`MonarrError::Policy`) and cannot announce:
+Every build of `monarr-bt` derives its wire identity at **compile time** from `CARGO_PKG_VERSION` (`crates/monarr-bt/Cargo.toml`). Spoofed Peer-IDs or User-Agents fail startup (`MonarrError::Policy`) and cannot announce:
 
 | Attribute | Value / Format | Validation Pattern | Enforced In |
 | :--- | :--- | :--- | :--- |
-| **HTTP `User-Agent`** | `Monarr/<major>.<minor>.<patch>` (e.g. `Monarr/0.1.0`) | `^Monarr/\d+\.\d+\.\d+$` | [`src/policy.rs`](src/policy.rs) (`validate_honest_user_agent`) |
-| **Peer-ID (20 bytes)** | `-MN0100-` + 12 `[0-9A-Za-z]` bytes | `^-MN[0-9]{4}-[0-9A-Za-z]{12}$` | [`src/policy.rs`](src/policy.rs) (`generate_honest_peer_id`) |
-| **Announce URL Encoding** | Unreserved ASCII chars left raw per Ocelot/Gazelle query expectations | Exact literal `-MN0100-...` | [`src/tracker.rs`](src/tracker.rs) (`RFC3986_UNRESERVED`) |
-| **HTTP TLS Stack** | Pure-Rust `rustls` + `webpki-roots` | No proxy / system SSL env tampering | [`src/tracker.rs`](src/tracker.rs) |
+| **HTTP `User-Agent`** | `Monarr/<M>.<m>.<p>` (`v0.2.0` GA: `Monarr/0.2.0`) | `^Monarr/\d+\.\d+\.\d+$` | [`crates/monarr-bt/src/policy.rs`](crates/monarr-bt/src/policy.rs) (`compiled_wire_user_agent`, `validate_honest_user_agent`) |
+| **Peer-ID (20 bytes)** | `-MN<M><m><pp>-` + 12 `[0-9A-Za-z]` bytes (`v0.2.0` GA: `-MN0200-`) | `^-MN[0-9]{4}-[0-9A-Za-z]{12}$` | [`crates/monarr-bt/src/policy.rs`](crates/monarr-bt/src/policy.rs) (`compiled_peer_id_prefix`, `generate_honest_peer_id`) |
+| **Announce URL Encoding** | RFC-3986 unreserved ASCII left unencoded per Ocelot/Gazelle query expectations | Exact literal `peer_id=-MN0200-...` | [`crates/monarr-bt/src/tracker.rs`](crates/monarr-bt/src/tracker.rs) (`RFC3986_UNRESERVED`) |
+| **HTTP TLS Stack** | Pure-Rust `rustls` + `webpki-roots` (zero OpenSSL) | Strict SSRF & DNS-pinning guard | [`crates/monarr-bt/src/tracker.rs`](crates/monarr-bt/src/tracker.rs), [`crates/monarr-bt/src/net_guard.rs`](crates/monarr-bt/src/net_guard.rs) |
 
 ---
 
 ## 2. Guarantees Required by Private Trackers (And How the Code Enforces Them)
 
-### A. BEP-27 `private=1` Isolation Is Non-Negotiable
-- **Software Lock:** `allow_private_override` is explicitly a **no-op** in [`src/policy.rs`](src/policy.rs) (`SwarmPolicy::derive_with_strict`). Even if an operator puts `allow_private_override = true` in a config file, `monarr-bt` logs a warning and sets:
-  - `dht_enabled = false`
-  - `pex_enabled = false`
-  - `lsd_enabled = false`
-  - `bep10_enabled = false`
-  - `metadata_exchange_enabled = false` (BEP-9)
-  - `webseed_enabled = false`
-  - `allow_fallback_trackers = false`
-- **Frame-Level Enforcement:** Any extended handshake or `ut_metadata` frame received on a private torrent is dropped immediately and counted in telemetry (`bep10_private_drops`, `bep9_private_drops`).
-- **Compile-Time Stripping (`--no-default-features`):** Building without `bt-public-discovery` removes the entire DHT implementation (`src/dht.rs`) at compile time—no DHT socket or UDP KRPC parser exists in the resulting binary.
-- **uTP / DHT Socket Separation:** On BEP-29 uTP UDP sockets (`src/utp.rs`), non-uTP KRPC DHT datagrams are rejected and counted (`utp_dht_crosstalk_blocked`).
+### A. BEP-27 `private=1` Isolation & Compile-Time Public-Discovery Removal
+- **Compiled Out by Default (`default = []`):** `crates/monarr-bt/Cargo.toml` disables `bt-public-discovery` by default (`monarr_bt::PUBLIC_DISCOVERY_COMPILED == false`). Release binaries contain **zero** DHT (BEP-5/32/42), PEX (BEP-11), LSD (BEP-14), `ut_metadata` (BEP-9), or WebSeed (BEP-19) code — see [`crates/monarr-bt/src/public_discovery/README.md`](crates/monarr-bt/src/public_discovery/README.md).
+- **Software-Locked `private=1` Policy:** `allow_private_override` is explicitly a **no-op** in [`crates/monarr-bt/src/policy.rs`](crates/monarr-bt/src/policy.rs). Even in optional benchmark builds (`--features bt-public-discovery`), private torrents and strict-whitelist domains are mutually quarantined from public discovery.
+- **Frame-Level Enforcement:** Any unexpected BEP-10/BEP-9/BEP-11 extension frame on a private torrent is dropped and counted (`bep10_private_drops`, `bep9_private_drops`); uTP sockets reject KRPC DHT crosstalk (`utp_dht_crosstalk_blocked`).
 
 ### B. Exact, Un-Spoofable Announce Byte Accounting
-- **Zero-Spoof `downloaded=` (`src/tracker.rs`, `src/swarm.rs`):** `session_downloaded` increments **only after full piece SHA-1 / BEP-52 SHA-256 verification succeeds**. Raw wire bytes, rejected blocks, failed hashes, and duplicate endgame blocks are excluded and tracked separately (`total_duplicate_block_bytes`, `total_corrupt_bytes`).
+- **Verified-Only `downloaded=` (`crates/monarr-bt/src/tracker.rs`, `swarm.rs`):** `session_downloaded` increments **strictly after full piece SHA-1 / BEP-52 SHA-256 verification succeeds**. Corrupt pieces and duplicate endgame blocks are excluded and tracked separately (`total_duplicate_block_bytes`, `total_corrupt_bytes`).
 - **Accurate `uploaded=`:** Tracks only flushed bytes transmitted on established peer sockets (`total_flushed_uploaded_bytes`).
-- **Exact `left=` (`bytes` remaining):** Derived directly from verified pieces vs requested piece lengths; returns `0` when all requested pieces are verified.
-- **At-Most-Once `completed`:** The `event=completed` transition happens cleanly once when a torrent completes verification; resumed/already-complete seeds start with `event=started` (`left=0`) and **never** re-emit `completed`.
-- **Guaranteed `event=stopped`:** Graceful daemon shutdown sends `event=stopped` with final `uploaded`/`downloaded`/`left` within bounded timeouts (`shutdown_announce_timeout_secs`) before exiting.
-- **No Unapproved Cheat Logic:** There is zero code in the repository to modify reported upload ratios, suppress download reporting, fake freeleech flags, or rotate `peer_id` mid-session to evade snatch tracking.
+- **Exact `left=`:** Derived directly from verified pieces vs requested piece lengths; returns `0` when all requested pieces are verified.
+- **At-Most-Once `completed`:** `event=completed` fires once when a torrent completes verification; resumed/already-complete seeds start with `event=started` (`left=0`) and **never** re-emit `completed`.
+- **Guaranteed `event=stopped` (`numwant=0`):** Graceful daemon shutdown flushes `event=stopped` with final `uploaded`/`downloaded`/`left` within `shutdown_announce_timeout_secs` before exiting.
+- **Zero Cheat / Ratio Manipulation Code:** There is no code to alter upload ratios, suppress download reporting, spoof client IDs, or rotate `peer_id` mid-session.
 
 ### C. Respectful Tracker Protocol Hygiene
-- **Persistent Session `key=`:** A random 8-hex-character `key=` is generated once per torrent, stored in `0o600` compact resume metadata (`src/resume.rs`), and reused across restarts/IP updates.
-- **Strict `min_interval` Compliance:** Periodic announces cannot fire earlier than `max(interval, min_interval)`. Transient HTTP `5xx` or network timeouts trigger bounded exponential backoff (`announces_retried_backoff`) rather than tracker hammering.
-- **Fail-Closed Strict-Whitelist Interlock (`src/policy.rs`):** Trackers explicitly added to `strict_whitelist_domains` are refused at add/announce time unless explicitly listed in `approved_private_trackers`, protecting users from accidental announces during development or testing.
+- **Persistent Session `key=`:** A random 8-hex-character `key=` is generated once per torrent, stored in `0o600` compact resume metadata (`crates/monarr-bt/src/resume.rs`), and reused across restarts/IP updates.
+- **Strict `min_interval` Compliance:** Periodic announces obey `max(interval, min_interval)`. Transient HTTP `5xx` / timeouts apply bounded exponential backoff (`announces_retried_backoff`) instead of tracker hammering.
+- **Fail-Closed Strict-Whitelist Interlock (`crates/monarr-bt/src/policy.rs`, `crates/monarr-bt-core/src/policy.rs`):** Strict-whitelist trackers are refused at admission and announce time unless explicitly approved; BTN domains (`broadcasthe.net`, `landof.tv`) are immutably blocked in all configurations.
 
 ### D. Privacy, Memory Safety & Storage Hygiene
-- **`#![forbid(unsafe_code)]`:** Zero `unsafe` Rust blocks in the crate, protecting trackers and seeders alike from memory corruption triggered by malformed `.torrent` files or hostile peer frames.
-- **0o600 Secret Hygiene:** Fastresume metadata, partfiles, and security logs lock directory/file permissions to `0o700`/`0o600`, and every URL logged or emitted passes through `redact_url_secrets()`.
-- **Bounded Resource Footprint:** Runs cleanly inside tight memory limits (`< 64 MiB` idle, < 256 MiB under load) without unbounded peer/piece buffers.
+- **`#![forbid(unsafe_code)]`:** Zero `unsafe` Rust blocks workspace-wide (`[workspace.lints.rust] unsafe_code = "forbid"`).
+- **0o600/0o700 Custody & Secret Redaction:** Fastresume metadata, SQLite state, partfiles, config, and CAPMail keys enforce `0o700`/`0o600` Unix permissions, and every logged or emitted URL passes through `redact_url_secrets()`.
+- **Bounded Resource Footprint:** Runs cleanly inside a strict `256 MiB` container memory limit (`< 64 MiB` idle) with cgroup-aware buffer ceilings (`ContainerMemoryBudget`).
 
 ---
 
 ## 3. Reproducible Independent Verification
 
-Auditors can clone this repo, verify zero `unsafe`, build with DHT stripped, and run the complete conformance suite against an isolated loopback HTTP tracker & peer wire harness:
+Auditors can clone this repo, verify zero `unsafe`, confirm zero public-discovery compilation, and run the full private-tracker release gate and live loopback swarm conformance suite:
 
 ```bash
-# 1. Verify no unsafe blocks exist anywhere in crate or tests
-! grep -rnE 'unsafe\s*(\{|fn\b|impl\b|trait\b)' src/ tests/
+# 1. Verify no unsafe blocks exist anywhere in crates or binaries
+! grep -rnE '(^|[^A-Za-z0-9_])unsafe\s*\{' crates/ bin/
 
-# 2. Verify private-only build compiles cleanly with zero DHT code
-cargo check --no-default-features --all-targets
+# 2. Verify private-only default build compiles cleanly with zero public discovery & zero OpenSSL
+cargo clippy --locked --workspace --all-targets -- -D warnings
+! cargo tree --locked -p monarr-bt-cli -e features | grep -E 'bt-public-discovery|openssl-sys'
 
-# 3. Run unit tests + swarm_conformance integration suite
-cargo test -- --test-threads=4
+# 3. Run the dedicated private-tracker release gate & full workspace test suite
+cargo test --locked -p monarr-bt --test private_tracker_release_gate -- --nocapture
+cargo test --locked --workspace
 
-# 4. Run just the live loopback tracker/swarm compliance tests with output
-cargo test --test swarm_conformance -- --nocapture
+# 4. Run offline compliance self-audit via the compiled CLI
+cargo run --locked -p monarr-bt-cli -- audit
+
+# 5. Optional: run the live 3-way Docker interop lab (qBit <-> monarr-bt <-> Transmission + PCAP oracle)
+bash scripts/bt_interop_lab/run_interop.sh
 ```
-
-Relevant conformance test cases in [`tests/swarm_conformance.rs`](tests/swarm_conformance.rs) verify:
-- End-to-end download & seed handshake + piece exchange using `-MN0100-` and `Monarr/0.1.0`
-- Multi-announce lifecycle (`started` → periodic → at-most-once `completed` → `stopped`) and session `key=` persistence
-- Verified-only `downloaded=` accounting in the presence of corrupt & duplicate blocks
-- BEP-27 `private=1` blocking of DHT, PEX, LSD, BEP-9, and BEP-10 frames
-- Strict `min_interval` enforcement & `strict_whitelist_domains` fail-closed interlock
-- Per-file `DoNotDownload` zero-preallocation and boundary partfile isolation
-- `0o600`/`0o700` file permission verification on fastresume & partfiles
-- Compliance audit (`BtComplianceAuditReport`) reporting `overall_compliant == true` across all 13 checks.
