@@ -119,8 +119,8 @@ Standalone `monarr-bt` enables **`core`**, **`bt`**, and **`transfers`** toolset
 ### `transfers` Toolset (8 Tools)
 - `monarr_transfers_list`, `monarr_transfer_add`, `monarr_transfer_control`, `monarr_transfer_blocklist`, `monarr_diagnose_transfer`, `monarr_queue_hygiene`, `monarr_queue_list`, `monarr_blocklist_list`
 
-### `core` Toolset (13 Tools)
-- `monarr_status`, `monarr_modules_list`, `monarr_module_toggle`, `monarr_config_get`, `monarr_config_patch`, `monarr_arr_discover`, `monarr_arr_port`, `monarr_transition_status`, `monarr_transition_discover`, `monarr_transition_parity`, `monarr_transition_shadow`, `monarr_transition_cutover`, `monarr_transition_rollback`
+### `core` Toolset (5 Tools)
+- `monarr_status`, `monarr_modules_list`, `monarr_module_toggle`, `monarr_config_get`, `monarr_config_patch`
 
 ### Read-Only Resources (`resources/read`) & Prompts (`prompts/get`)
 - **Resources:** `monarr://status`, `monarr://config`, `monarr://bt/telemetry`, `monarr://bt/dials`, `monarr://bt/diagnose`, `monarr://transfers`, `monarr://agent-guide`
@@ -220,7 +220,7 @@ Reference deployment manifests live under `deploy/`:
 ### Release Roadmap & Upgrading Without Ghost Peers (`monarr-bt v0.2.0` GA)
 
 - **Tiered Release Status:** `0.1.x` (`Monarr/0.1.0` / `-MN0100-`, pre-release) completed initial interop and soak validation -> **`0.2.0` (`monarr-bt-v0.2.0`, `Monarr/0.2.0` / `-MN0200-`) is shipped as GA** with adaptive host-memory pressure scaling (`classify_memory_pressure`), Linux musl `mimalloc`, sparse peer bitfield byte-skipping, slashless proxy URL fail-closed checks, and optional remote-only CAPMail v0.1 -> `1.0.0` (`Monarr/1.0.0` / `-MN1000-`) targets strict-whitelist Gazelle/Ocelot trackers. See [TRACKER_COMPLIANCE.md](TRACKER_COMPLIANCE.md#7-tiered-release--whitelisting-roadmap).
-- **Zero-Ghost-Peer Upgrade (`monarr-bt-v0.2.0`):** Always stop `monarr-bt` gracefully (`systemctl stop monarr-bt` or `docker compose stop -t 20 monarr-bt`) so `event=stopped` (`numwant=0`) flushes before replacing the binary/image (`ghcr.io/caelator/monarr-bt:v0.2.0`), verify `SHA256SUMS.txt` / `cosign` / `gh attestation verify monarr-bt-v0.2.0-x86_64-unknown-linux-musl.tar.gz --owner getmonarr`, run `monarr-bt verify-config`, restart, and confirm `monarr-bt doctor` reports `ok: true`.
+- **Zero-Ghost-Peer Upgrade (`monarr-bt-v0.2.0`):** Always stop `monarr-bt` gracefully (`systemctl stop monarr-bt` or `docker compose stop -t 20 monarr-bt`) so `event=stopped` (`numwant=0`) flushes before replacing the binary/image (`ghcr.io/caelator/monarr-bt:v0.2.0`), verify `SHA256SUMS.txt` / `cosign` / `gh attestation verify monarr-bt-v0.2.0-x86_64-unknown-linux-musl.tar.gz --owner caelator`, run `monarr-bt verify-config`, restart, and confirm `monarr-bt doctor` reports `ok: true`.
 
 ### Docker Compose Quickstart
 ```bash

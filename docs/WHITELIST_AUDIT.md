@@ -7,7 +7,7 @@
 - **Strict-Whitelist Interlock:** `check_strict_whitelist_interlock()` fail-closed blocks unapproved `native_bt` announces to `broadcasthe.net`, `landof.tv`, and `passthepopcorn.me` unless explicitly authorized in `approved_private_trackers` (`use_default_strict_whitelist = true`, `approved_private_trackers = []` by default).
 - **Versioning Policy:** Every future protocol or engine release increments the 4-digit version segment in `-MNxxyy-` and the HTTP `User-Agent` header monotonically.
 
-> For the full private-tracker staff compliance dossier and release roadmap, see [`docs/TRACKER_COMPLIANCE.md`](./monarr-bt/TRACKER_COMPLIANCE.md).
+> For the full private-tracker staff compliance dossier and release roadmap, see [`docs/TRACKER_COMPLIANCE.md`](./TRACKER_COMPLIANCE.md).
 
 ---
 
@@ -26,7 +26,7 @@
    - Pre-existing/imported/rechecked torrents starting at `100%` (`pre_verified = true`) initialize `TrackerSession::completed_sent = true` and **never** emit `event=completed`.
    - Active downloads emit `event=completed` **at most once** when transitioning from `< 100%` to `100%` verified on disk (and only if `session_started == true`).
 5. **Interval & `min interval` Enforcement:** Periodic and manual re-announces strictly honor tracker-returned `interval` and `min interval` bounds (`TrackerSession::plan_announce`).
-6. **Clean `event=stopped` Shutdown & Redaction:** Pause, remove, and daemon shutdown (`NativeBtEngine::flush_stopped_announces`) stop the swarm, send `event=stopped` with `numwant=0` bounded by `shutdown_announce_timeout_secs`, and flush compact fastresume state. `inspect_transfer()` redacts tracker URLs via `monarr_core::redact_url_secrets()`.
+6. **Clean `event=stopped` Shutdown & Redaction:** Pause, remove, and daemon shutdown (`NativeBtEngine::flush_stopped_announces`) stop the swarm, send `event=stopped` with `numwant=0` bounded by `shutdown_announce_timeout_secs`, and flush compact fastresume state. `inspect_transfer()` redacts tracker URLs via `monarr_bt_core::redact_url_secrets()`.
 
 ---
 

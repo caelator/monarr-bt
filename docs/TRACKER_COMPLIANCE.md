@@ -101,7 +101,7 @@ Implemented in `crates/monarr-bt/src/tracker.rs` (`TrackerSession`) and `crates/
 | **Accidental public torrent admission** | Standalone `monarr-bt` defaults `[daemon].require_private_torrents = true` (`check_private_only_admission`), rejecting magnets and `private=0` `.torrent` payloads with `MonarrError::Policy` across CLI, MCP, and optional `[qbit]` `/api/v2/torrents/add`. |
 | **Optional qBittorrent `/api/v2/*` API exposure** | Disabled by default (`[qbit].enabled = false`). When enabled for `*arr` / `cross-seed`, enforces fail-closed non-anonymous authentication, login throttling, `Origin`/`Referer` CSRF checks, SSRF + `check_tracker_url_policy` on URL adds (including 3xx redirects), `download_roots` containment, `setPreferences` refusal of `dht`/`pex`/`lsd = true`, and `DeletePolicy::SafeHardlink` on `deleteFiles=true`. |
 | **Optional Remote-Only CAPMail v0.1 (`[capmail]`)** | Control-plane-only capability auth (`cap1.`) and HITL approval (`crates/monarr-capmail`), hard-disabled on `deployment_mode = "local"` (`404` routes, zero `.capmail.key`). Never touches BitTorrent wire handshakes, peers, or tracker announces. |
-| **Passkey / secret leakage in logs, errors, telemetry, or MCP** | `redact_url_secrets()` (`crates/monarr-core/src/secret.rs`) and `redact_error_urls()` (`crates/monarr-bt/src/tracker.rs`) strip `?passkey=`, `?authkey=`, `?torrent_pass=`, `?pid=`, `?key=`, userinfo, and long hex/token path segments across HTTP/HTTPS/UDP/magnet URLs before logging, telemetry, or MCP responses. |
+| **Passkey / secret leakage in logs, errors, telemetry, or MCP** | `redact_url_secrets()` (`crates/monarr-bt-core/src/secret.rs`) and `redact_error_urls()` (`crates/monarr-bt/src/tracker.rs`) strip `?passkey=`, `?authkey=`, `?torrent_pass=`, `?pid=`, `?key=`, userinfo, and long hex/token path segments across HTTP/HTTPS/UDP/magnet URLs before logging, telemetry, or MCP responses. |
 | **SSRF / LAN port scanning via tracker or peer lists** | `net_guard` (`ssrf_mitigation = true`) blocks loopback, RFC1918, link-local, CGNAT, NAT64, 6to4, Teredo, unspecified, multicast, `.localhost`/`.local`, and ports `< 1024`. |
 | **VPN drop / IP leak** | `bind_interface` binds all TCP/UDP/tracker sockets (`SO_BINDTODEVICE`/`IP_BOUND_IF`) fail-closed and disables UPnP/NAT-PMP; `proxy_url` routes all TCP HTTP(S) announces and peer dials through SOCKS5/SOCKS5h while blocking UDP trackers, uTP, port mapping, and dual-stack hints. |
 | **Untrusted external metadata injection via MCP** | `[mcp].fence_untrusted_data = true` sanitizes torrent names, tracker messages, and bidi control characters (`\u{202E}`) before returning MCP tool/resource payloads; destructive operations enforce two-phase `confirm_token`. |
@@ -160,7 +160,7 @@ To prevent ghost peers or unacknowledged uploaded/downloaded deltas when upgradi
      --certificate-identity-regexp "^https://github.com/caelator/monarr-bt/" \
      --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
      SHA256SUMS.txt
-   gh attestation verify monarr-bt-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
+   gh attestation verify monarr-bt-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz --owner caelator
    ```
 3. **Swap Binary / Image & Validate Config:**
    - Replace `/usr/local/bin/monarr-bt` (or update the GHCR digest/tag) and run `monarr-bt verify-config --config /etc/monarr-bt/monarr-bt.toml`.
