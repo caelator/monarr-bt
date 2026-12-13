@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -24,6 +24,7 @@ const DEFAULT_OPEN_FILES: usize = 256;
 const MAX_OPEN_FILES_CAP: usize = 1024;
 const WRITE_QUEUE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const WRITE_WORKERS: usize = 8;
+const READ_WORKERS: usize = 8;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
 const BLOCK_CACHE_SHARDS: usize = 16;
 const MOUNT_SPACE_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -744,10 +745,57 @@ struct CacheKey {
     len: u32,
 }
 
+impl CacheKey {
+    /// Canonical, piece-relative read window. A v2 piece is already a single
+    /// file. Clip v1 windows to the containing file, leaving split requests
+    /// and padding to the ordinary slice reader. No allocation on a hit.
+    fn window(self, map: &PieceMap, piece_sz: usize, limit: usize) -> Self {
+        let block = BLOCK_SIZE as usize;
+        let begin = self.begin as usize;
+        let end = begin + self.len as usize;
+        if !begin.is_multiple_of(block)
+            || (self.len != BLOCK_SIZE && !(end == piece_sz && self.len < BLOCK_SIZE))
+        {
+            return self;
+        }
+        let width = limit.clamp(block, READ_AHEAD_BYTES) / block * block;
+        let mut start = begin / width * width;
+        let mut stop = start.saturating_add(width).min(piece_sz);
+        if !map.is_pure_v2 {
+            let piece_start = self.piece as u64 * map.piece_length;
+            let offset = piece_start + begin as u64;
+            let idx = map
+                .files
+                .partition_point(|f| f.start_offset.saturating_add(f.length) <= offset);
+            let Some(file) = map.files.get(idx) else {
+                return self;
+            };
+            let file_end = file.start_offset.saturating_add(file.length);
+            if file.is_padding || offset < file.start_offset || file_end - offset < self.len as u64
+            {
+                return self;
+            }
+            start = start.max(file.start_offset.saturating_sub(piece_start) as usize);
+            stop = stop.min((file_end - piece_start).min(piece_sz as u64) as usize);
+        }
+        Self {
+            begin: start as u32,
+            len: (stop - start) as u32,
+            ..self
+        }
+    }
+
+    fn view(self, window: Self, bytes: Bytes) -> Bytes {
+        let offset = (self.begin - window.begin) as usize;
+        bytes.slice(offset..offset + self.len as usize)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskCacheStats {
     pub max_bytes: usize,
     pub used_bytes: usize,
+    /// Number of cached allocations, including whole read-ahead windows.
     pub entry_count: usize,
     pub hits: u64,
     pub misses: u64,
@@ -1039,6 +1087,7 @@ struct ShardedBlockCache {
     max_bytes: AtomicUsize,
     used_bytes: AtomicUsize,
     evict_cursor: AtomicUsize,
+    reads: Mutex<HashMap<CacheKey, watch::Sender<Option<Bytes>>>>,
 }
 
 impl ShardedBlockCache {
@@ -1048,6 +1097,7 @@ impl ShardedBlockCache {
             max_bytes: AtomicUsize::new(max_bytes.max(64 * 1024)),
             used_bytes: AtomicUsize::new(0),
             evict_cursor: AtomicUsize::new(0),
+            reads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1088,55 +1138,37 @@ impl ShardedBlockCache {
         }
     }
 
-    /// Zero-copy read-ahead batch insertion: slices `ra` into `step`-byte `Bytes` views under
-    /// a single shard lock acquisition (zero extra heap allocations or copies).
-    fn insert_read_ahead(
-        &self,
-        info_hash: [u8; 20],
-        piece: u32,
-        begin: u32,
-        ra: &Bytes,
-        step: usize,
-    ) {
-        let ra_len = ra.len();
-        let max_b = self.max_bytes.load(Ordering::Relaxed);
-        if ra_len == 0 || step == 0 || max_b == 0 {
-            return;
+    /// Recheck under the same lock that serializes publication and invalidation.
+    /// Reserve before waiting for a permit so queued reads can also be invalidated.
+    fn start_read(self: &Arc<Self>, key: CacheKey) -> Result<ReadStart> {
+        let mut active = self
+            .reads
+            .lock()
+            .map_err(|_| MonarrError::Internal("read registry poisoned".into()))?;
+        if let Some(tx) = active.get(&key) {
+            return Ok(ReadStart::Wait(tx.subscribe()));
         }
-        let idx = Self::shard_index(&info_hash);
-        if let Ok(mut shard) = self.shards[idx].lock() {
-            let mut off = 0usize;
-            while off < ra_len {
-                let take = step.min(ra_len - off);
-                if take <= max_b {
-                    let k = CacheKey {
-                        info_hash,
-                        piece,
-                        begin: begin.saturating_add(off as u32),
-                        len: take as u32,
-                    };
-                    let (added, replaced) = shard.insert(k, ra.slice(off..off + take));
-                    self.adjust_used_bytes(added, replaced);
-                }
-                off += take;
-            }
-            let fair_share = (max_b / BLOCK_CACHE_SHARDS).max(ra_len);
-            while self.used_bytes.load(Ordering::Relaxed) > max_b
-                && shard.used_bytes > fair_share
-                && shard.lru.len() > 1
-            {
-                let Some(freed) = shard.pop_lru_bytes() else {
-                    break;
-                };
-                self.sub_used_bytes(freed);
-            }
+        let idx = Self::shard_index(&key.info_hash);
+        let mut shard = self.shards[idx]
+            .lock()
+            .map_err(|_| MonarrError::Internal("block cache poisoned".into()))?;
+        // Initial lookup already counted this request.
+        if let Some(bytes) = shard.lru.get_mut(&key) {
+            return Ok(ReadStart::Ready(bytes.clone()));
         }
-        if self.used_bytes.load(Ordering::Relaxed) > max_b {
-            self.evict_global_down_to(max_b);
-        }
+        let (tx, rx) = watch::channel(None);
+        active.insert(key, tx);
+        Ok(ReadStart::Load(ReadJob {
+            cache: Arc::clone(self),
+            key,
+            rx,
+            queued: true,
+        }))
     }
 
     fn invalidate_piece(&self, info_hash: &[u8; 20], piece: u32) {
+        let mut active = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|key, _| &key.info_hash != info_hash || key.piece != piece);
         let idx = Self::shard_index(info_hash);
         if let Ok(mut shard) = self.shards[idx].lock() {
             let freed = shard.invalidate_piece(info_hash, piece);
@@ -1145,6 +1177,8 @@ impl ShardedBlockCache {
     }
 
     fn invalidate_info_hash(&self, info_hash: &[u8; 20]) {
+        let mut active = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|key, _| &key.info_hash != info_hash);
         let idx = Self::shard_index(info_hash);
         if let Ok(mut shard) = self.shards[idx].lock() {
             let freed = shard.invalidate_info_hash(info_hash);
@@ -1226,6 +1260,63 @@ impl ShardedBlockCache {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(freed))
             });
+    }
+}
+
+enum ReadStart {
+    Ready(Bytes),
+    Wait(watch::Receiver<Option<Bytes>>),
+    Load(ReadJob),
+}
+
+/// Owned by the blocking closure. Dropping the peer future cannot free
+/// its slot early or leave another peer waiting for a cancelled leader.
+struct ReadJob {
+    cache: Arc<ShardedBlockCache>,
+    key: CacheKey,
+    // Only the registry owns a sender. Removing a key immediately closes
+    // that generation's channel, even if the blocking read is still running.
+    rx: watch::Receiver<Option<Bytes>>,
+    queued: bool,
+}
+
+impl ReadJob {
+    fn publish(&self, bytes: &Bytes) -> Result<()> {
+        let mut active = self
+            .cache
+            .reads
+            .lock()
+            .map_err(|_| MonarrError::Internal("read registry poisoned".into()))?;
+        if self.rx.has_changed().is_err() {
+            return Err(MonarrError::Storage("upload read invalidated".into()));
+        }
+        // One LRU entry per allocation. A hot 16 KiB view can no longer
+        // pin a 256 KiB backing store charged as just one block.
+        self.cache.insert(self.key, bytes.clone());
+        if let Some(tx) = active.remove(&self.key) {
+            let _ = tx.send(Some(bytes.clone()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReadJob {
+    fn drop(&mut self) {
+        if self.rx.has_changed().is_err() {
+            return;
+        }
+        let mut active = self.cache.reads.lock().unwrap_or_else(|e| e.into_inner());
+        // Check again under the lock so an invalidated job never removes
+        // its replacement. On I/O error or panic, closing wakes all waiters.
+        if self.rx.has_changed().is_ok() {
+            if let Some(tx) = active.remove(&self.key) {
+                if self.queued {
+                    // The leader disconnected before dispatch. Let a follower
+                    // reserve the window instead of losing its request.
+                    let _ = tx.send(None);
+                }
+            }
+        }
     }
 }
 
@@ -2353,6 +2444,7 @@ impl Drop for WriteWorkerGuard {
 
 #[derive(Clone)]
 pub struct DiskIoEngine {
+    read_workers: Arc<Semaphore>,
     cache: Arc<ShardedBlockCache>,
     pool: Arc<FileHandlePool>,
     piece_buf_pool: Arc<PieceBufferPool>,
@@ -2443,6 +2535,7 @@ impl DiskIoEngine {
         let write_max = write_queue_max_bytes.max(4 * 1024 * 1024);
         let pool_bytes = (write_max / 2).max(32 * 1024 * 1024);
         Self {
+            read_workers: Arc::new(Semaphore::new(READ_WORKERS)),
             cache: Arc::new(ShardedBlockCache::new(max_cache_bytes.max(64 * 1024))),
             pool: Arc::new(FileHandlePool::new(max_open_files, counters)),
             piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(32, pool_bytes)),
@@ -2643,81 +2736,72 @@ impl DiskIoEngine {
             )));
         }
 
-        let key = CacheKey {
+        let request = CacheKey {
             info_hash,
             piece,
             begin,
             len,
         };
-        if let Some(hit) = self.cache.get(&key) {
-            return Ok(hit);
+        // A skipped slice may come from a different partfile store. Never
+        // satisfy it from a normal file's cache, or publish it to other peers.
+        let skipped = if let Some(prios) = &file_priorities {
+            map.map_piece_slice(piece, begin, len as usize)?
+                .iter()
+                .any(|s| prios.get(s.file_idx) == Some(&TransferFilePriority::DoNotDownload))
+        } else {
+            false
+        };
+        let key = if skipped {
+            request
+        } else {
+            let window =
+                request.window(&map, piece_sz, self.cache.max_bytes.load(Ordering::Relaxed));
+            if let Some(hit) = self.cache.get(&window) {
+                return Ok(request.view(window, hit));
+            }
+            window
+        };
+
+        let mut job = if skipped {
+            None
+        } else {
+            loop {
+                match self.cache.start_read(key)? {
+                    ReadStart::Ready(bytes) => return Ok(request.view(key, bytes)),
+                    ReadStart::Wait(mut rx) => {
+                        rx.changed().await.map_err(|_| {
+                            MonarrError::Storage("shared upload read failed or invalidated".into())
+                        })?;
+                        let shared = rx.borrow().clone();
+                        if let Some(bytes) = shared {
+                            return Ok(request.view(key, bytes));
+                        }
+                    }
+                    ReadStart::Load(job) => break Some(job),
+                }
+            }
+        };
+        // Only leaders and non-cacheable reads consume a permit. Move it
+        // into the blocking closure so peer cancellation cannot free it early.
+        let permit = Arc::clone(&self.read_workers)
+            .acquire_owned()
+            .await
+            .map_err(|_| MonarrError::Internal("upload read gate closed".into()))?;
+        if let Some(job) = &mut job {
+            if job.rx.has_changed().is_err() {
+                return Err(MonarrError::Storage("upload read invalidated".into()));
+            }
+            job.queued = false;
         }
 
-        let slices = map.map_piece_slice(piece, begin, len as usize)?;
-        let cache = Arc::clone(&self.cache);
         let pool = Arc::clone(&self.pool);
-
-        let is_skipped = |file_idx: usize| -> bool {
-            file_priorities
-                .as_ref()
-                .and_then(|p| p.get(file_idx).copied())
-                == Some(TransferFilePriority::DoNotDownload)
-        };
-        let is_padding =
-            |file_idx: usize| -> bool { map.files.get(file_idx).is_some_and(|mf| mf.is_padding) };
-
-        // Compute bounded single-file sequential read-ahead inside current piece & file bounds
-        // using O(1) direct index lookup in `map.files`.
-        let single_file_ra = if slices.len() == 1
-            && len == BLOCK_SIZE
-            && !is_padding(slices[0].file_idx)
-            && !is_skipped(slices[0].file_idx)
-        {
-            let s = &slices[0];
-            map.files
-                .get(s.file_idx)
-                .filter(|mf| mf.file_idx == s.file_idx && s.file_offset < mf.length)
-                .or_else(|| {
-                    map.files
-                        .iter()
-                        .find(|mf| mf.file_idx == s.file_idx && s.file_offset < mf.length)
-                })
-                .map(|mf| {
-                    let file_rem = (mf.length - s.file_offset) as usize;
-                    let piece_rem = piece_sz.saturating_sub(begin as usize);
-                    file_rem
-                        .min(piece_rem)
-                        .min(READ_AHEAD_BYTES)
-                        .max(len as usize)
-                })
-        } else {
-            None
-        };
-
         let io_metrics = Arc::clone(&self.io_metrics);
         tokio::task::spawn_blocking(move || -> Result<Bytes> {
+            let _permit = permit;
             let read_started = Instant::now();
-            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
-            if let Some(ra_len) = single_file_ra {
-                let s = &slices[0];
-                let file = pool.get_or_open_with_canon(
-                    &map.save_root,
-                    canon_root.as_deref(),
-                    &s.path,
-                    false,
-                )?;
-                let mut ra_buf = vec![0u8; ra_len];
-                read_exact_at_file(&file, s.file_offset, &mut ra_buf)?;
-                io_metrics.record_read(read_started.elapsed());
-                // Zero-copy read-ahead: one buffer ownership transfer into `Bytes`, sliced into
-                // 16 KiB views without extra heap allocations or memcpy.
-                let ra = Bytes::from(ra_buf);
-                let requested = ra.slice(..len as usize);
-                cache.insert_read_ahead(info_hash, piece, begin, &ra, BLOCK_SIZE as usize);
-                return Ok(requested);
-            }
-
-            let mut out = vec![0u8; len as usize];
+            let slices = map.map_piece_slice(piece, key.begin, key.len as usize)?;
+            let canon_root = map.canonical_save_root();
+            let mut out = vec![0u8; key.len as usize];
             let mut pos = 0usize;
             let mut full_piece_slices: Option<Vec<FileSlice>> = None;
             for slice in slices {
@@ -2776,19 +2860,17 @@ impl DiskIoEngine {
                         )));
                     }
                 }
-                let file = pool.get_or_open_with_canon(
-                    &map.save_root,
-                    canon_root.as_deref(),
-                    &slice.path,
-                    false,
-                )?;
+                let file =
+                    pool.get_or_open_with_canon(&map.save_root, canon_root, &slice.path, false)?;
                 read_exact_at_file(&file, slice.file_offset, &mut out[pos..pos + slice.len])?;
                 pos += slice.len;
             }
             io_metrics.record_read(read_started.elapsed());
             let bytes = Bytes::from(out);
-            cache.insert(key, bytes.clone());
-            Ok(bytes)
+            if let Some(job) = job {
+                job.publish(&bytes)?;
+            }
+            Ok(request.view(key, bytes))
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("disk read join error: {e}")))?
@@ -3665,6 +3747,112 @@ mod tests {
             .await
             .unwrap();
         assert!(counters.file_pool_hits.load(Ordering::Relaxed) >= 1);
+    }
+
+    fn poll_pending<F: std::future::Future>(f: std::pin::Pin<&mut F>) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(f.poll(&mut cx).is_pending());
+    }
+
+    #[tokio::test]
+    async fn upload_reads_share_one_window_even_if_the_first_peer_disconnects() {
+        let dir = tempdir().unwrap();
+        let data: Vec<u8> = (0..READ_AHEAD_BYTES).map(|i| (i % 251) as u8).collect();
+        let meta = make_multifile_metainfo(&data, &[7; 20], READ_AHEAD_BYTES);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(READ_AHEAD_BYTES);
+        disk.write_verified_piece(meta.info_hash_v1, map.clone(), 0, data.clone())
+            .await
+            .unwrap();
+
+        // Start at the last block. Keep the file pool locked until all
+        // requests overlap, then cancel the initiating peer during I/O.
+        let mut reads: Vec<_> = (0..16)
+            .rev()
+            .map(|b| {
+                Box::pin(disk.read_block(
+                    meta.info_hash_v1,
+                    map.clone(),
+                    0,
+                    b * BLOCK_SIZE,
+                    BLOCK_SIZE,
+                ))
+            })
+            .collect();
+        {
+            let _block_open = disk.pool.inner.lock().unwrap();
+            for read in &mut reads {
+                poll_pending(read.as_mut());
+            }
+            drop(reads.remove(0));
+            assert_eq!(disk.read_workers.available_permits(), READ_WORKERS - 1);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (block, read) in reads.into_iter().rev().enumerate() {
+                let offset = block * BLOCK_SIZE as usize;
+                assert_eq!(
+                    read.await.unwrap().as_ref(),
+                    &data[offset..offset + BLOCK_SIZE as usize]
+                );
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(disk.io_metrics().read_ops_total, 1);
+        assert_eq!(disk.cache_stats().used_bytes, data.len());
+    }
+
+    #[tokio::test]
+    async fn queued_upload_cancellation_hands_off_and_invalidation_fences_old_reads() {
+        let dir = tempdir().unwrap();
+        let data = vec![0x4c; READ_AHEAD_BYTES];
+        let meta = make_multifile_metainfo(&data, &[7; 20], READ_AHEAD_BYTES);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(READ_AHEAD_BYTES);
+        let hash = meta.info_hash_v1;
+        disk.write_verified_piece(hash, map.clone(), 0, data)
+            .await
+            .unwrap();
+        let read = || Box::pin(disk.read_block(hash, map.clone(), 0, 0, BLOCK_SIZE));
+
+        let held = disk
+            .read_workers
+            .acquire_many(READ_WORKERS as u32)
+            .await
+            .unwrap();
+        let mut leader = read();
+        let mut follower = read();
+        poll_pending(leader.as_mut());
+        poll_pending(follower.as_mut());
+        drop(leader);
+        drop(held);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), follower)
+                .await
+                .unwrap()
+                .unwrap()[0],
+            0x4c
+        );
+        disk.cache.invalidate_piece(&hash, 0);
+
+        let mut old = read();
+        let mut waiting = read();
+        let mut replacement = read();
+        {
+            let _block_open = disk.pool.inner.lock().unwrap();
+            poll_pending(old.as_mut());
+            poll_pending(waiting.as_mut());
+            disk.cache.invalidate_piece(&hash, 0);
+            poll_pending(replacement.as_mut());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(old.await.is_err());
+            assert!(waiting.await.is_err());
+            assert_eq!(replacement.await.unwrap()[0], 0x4c);
+        })
+        .await
+        .unwrap();
+        assert_eq!(disk.io_metrics().read_ops_total, 3);
     }
 
     #[test]
@@ -4824,6 +5012,13 @@ mod tests {
         let f2_path = dir.path().join("Test.Release/extras/sub.srt");
         std::fs::create_dir_all(f2_path.parent().unwrap()).unwrap();
         std::fs::write(&f2_path, vec![0u8; file2.len()]).unwrap();
+
+        // A warm ordinary-file cache must not mask a skipped partfile slice.
+        let ordinary = disk
+            .read_block(meta.info_hash_v1, map.clone(), 0, 0, 16_384)
+            .await
+            .unwrap();
+        assert_eq!(&ordinary[file1.len()..], &[0; 6_384]);
 
         // Reading piece 0 MUST consult partfile first and return verified bytes, not zeros.
         let blk = disk

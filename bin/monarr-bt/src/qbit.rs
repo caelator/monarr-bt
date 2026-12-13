@@ -285,6 +285,15 @@ impl QbitCompatBackend for StandaloneQbitBackend {
         self.control.bt_native_telemetry().await
     }
 
+    async fn inventory_stats(&self, hashes: &[&str]) -> Result<monarr_qbit_compat::QbitInventory> {
+        self.control.require_bt_enabled()?;
+        Ok(monarr_qbit_compat::QbitInventory {
+            torrents: self.control.bt.inventory_stats(hashes).await,
+            // Native telemetry has no dht_nodes field. Preserve the WebAPI default.
+            dht_nodes: 0,
+        })
+    }
+
     async fn bt_queue_prefs_get(&self) -> Result<Value> {
         self.control.bt_queue_prefs_get().await
     }

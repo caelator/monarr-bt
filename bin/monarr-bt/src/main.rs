@@ -390,6 +390,12 @@ async fn main() -> Result<()> {
             qbit,
             no_qbit,
         } => {
+            // Concurrent read buffers can pin sparsely used huge pages in
+            // mimalloc arenas. Limit the policy to this daemon process.
+            #[cfg(all(target_os = "linux", target_env = "musl"))]
+            if let Err(error) = rustix::thread::disable_transparent_huge_pages(true) {
+                eprintln!("Could not disable transparent huge pages for this process: {error}");
+            }
             let qbit_override = if qbit {
                 Some(true)
             } else if no_qbit {

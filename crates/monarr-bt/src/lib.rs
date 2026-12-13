@@ -41,8 +41,8 @@ use monarr_bt_core::{
     AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits,
     MigratedSeedStats, Module, ModuleId, MonarrError, MonarrEvent, Result, TorrentPeerBatch,
     TransferAction, TransferBackend, TransferBackendKind, TransferContentLayout,
-    TransferDetailView, TransferFile, TransferFilePriority, TransferInfo, TransferSource,
-    TransferState, TransferTrackerInfo, TransferTuningPatch,
+    TransferDetailView, TransferFile, TransferFilePriority, TransferInfo, TransferInventoryStats,
+    TransferSource, TransferState, TransferTrackerInfo, TransferTuningPatch,
 };
 use monarr_bt_runtime::admission::{AdmissionKind, SharedAdmissionController};
 use monarr_bt_runtime::memory::ContainerMemoryBudget;
@@ -899,6 +899,66 @@ impl NativeBtEngine {
             .await
             .get(&info_hash.to_ascii_lowercase())
             .map(|e| e.policy())
+    }
+
+    /// Read only the fields displayed by inventory APIs. Release the entry map
+    /// before taking any per-torrent locks, as in the full diagnostic snapshot.
+    pub async fn inventory_stats(
+        &self,
+        hashes: &[&str],
+    ) -> HashMap<String, TransferInventoryStats> {
+        let entries: Vec<_> = {
+            let all = self.entries.read().await;
+            hashes
+                .iter()
+                .filter_map(|hash| {
+                    let key = hash.to_ascii_lowercase();
+                    all.get(&key).map(|entry| (key, Arc::clone(entry)))
+                })
+                .collect()
+        };
+        entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let mut stats = TransferInventoryStats {
+                    total_pieces: entry.total_piece_count() as u64,
+                    session_downloaded: Some(0),
+                    session_uploaded: Some(0),
+                    verified_bytes: Some(0),
+                    ..Default::default()
+                };
+                if let Ok(tracker) = entry.tracker.lock() {
+                    stats.session_downloaded = Some(tracker.session_downloaded);
+                    stats.session_uploaded = Some(tracker.session_uploaded);
+                    stats.interval_secs = tracker.interval_secs;
+                    // The tracker can omit either field on a later announce.
+                    for record in tracker.recent_announces.iter().rev() {
+                        if stats.seeders == 0 {
+                            stats.seeders = record.seeders.unwrap_or(0) as u64;
+                        }
+                        if stats.leechers == 0 {
+                            stats.leechers = record.leechers.unwrap_or(0) as u64;
+                        }
+                        if stats.seeders > 0 && stats.leechers > 0 {
+                            break;
+                        }
+                    }
+                }
+                if let Ok(picker) = entry.picker.lock() {
+                    stats.verified_bytes = Some(picker.verified_bytes());
+                    stats.pieces_verified = picker.have().count_ones() as u64;
+                    stats.duplicate_block_bytes = picker.duplicate_block_bytes;
+                }
+                stats.connected_peers =
+                    Some(entry.peers.lock().map(|g| g.len() as u64).unwrap_or(0));
+                stats.candidate_peers = entry
+                    .peer_candidates
+                    .lock()
+                    .map(|g| g.len() as u64)
+                    .unwrap_or(0);
+                (key, stats)
+            })
+            .collect()
     }
 
     /// Capture a live telemetry snapshot and run runtime BTN/BEP-27 compliance checks.
@@ -1894,39 +1954,38 @@ impl NativeBtEngine {
 
         // 1. Parallel bounded stopped + parked-stop announces under global shutdown budget.
         if !to_flush.is_empty() {
-            let sem = Arc::new(tokio::sync::Semaphore::new(SHUTDOWN_ANNOUNCE_CONCURRENCY));
+            // Bound allocations as well as I/O. Admit work before creating large futures.
             let per_entry_cap = total_budget.min(Duration::from_secs(4));
             let mut join_set = tokio::task::JoinSet::new();
-            for (entry, is_active, needs_stop_announce) in to_flush {
-                let sem_c = Arc::clone(&sem);
-                let coord = self.coordinator.clone();
-                join_set.spawn(async move {
-                    let Ok(_permit) = sem_c.acquire_owned().await else {
-                        return;
-                    };
-                    let meta = entry.metainfo_arc();
-                    let _ = tokio::time::timeout(per_entry_cap, async {
-                        entry.cancel_pending_stop();
-                        if is_active {
-                            coord.stop_swarm(&entry, true).await;
-                        } else if needs_stop_announce {
-                            let _ = coord
-                                .announce_event(&entry, AnnounceEvent::Stopped, true)
-                                .await;
-                        }
-                        coord.deliver_parked_stops(&entry, &meta, port, None).await;
-                    })
-                    .await;
-                    let status = entry.tracker_status.lock().ok().and_then(|g| g.clone());
-                    info!(
-                        info_hash = %meta.info_hash_v1_hex,
-                        status = ?status,
-                        "flushed shutdown stopped announce"
-                    );
-                });
-            }
             let announce_budget = total_budget.saturating_mul(3) / 4;
             let _ = tokio::time::timeout(announce_budget.max(Duration::from_millis(200)), async {
+                for (entry, is_active, needs_stop_announce) in to_flush {
+                    if join_set.len() >= SHUTDOWN_ANNOUNCE_CONCURRENCY {
+                        let _ = join_set.join_next().await;
+                    }
+                    let coord = self.coordinator.clone();
+                    join_set.spawn(async move {
+                        let meta = entry.metainfo_arc();
+                        let _ = tokio::time::timeout(per_entry_cap, async {
+                            entry.cancel_pending_stop();
+                            if is_active {
+                                coord.stop_swarm(&entry, true).await;
+                            } else if needs_stop_announce {
+                                let _ = coord
+                                    .announce_event(&entry, AnnounceEvent::Stopped, true)
+                                    .await;
+                            }
+                            coord.deliver_parked_stops(&entry, &meta, port, None).await;
+                        })
+                        .await;
+                        let status = entry.tracker_status.lock().ok().and_then(|g| g.clone());
+                        info!(
+                            info_hash = %meta.info_hash_v1_hex,
+                            status = ?status,
+                            "flushed shutdown stopped announce"
+                        );
+                    });
+                }
                 while join_set.join_next().await.is_some() {}
             })
             .await;
@@ -1934,46 +1993,37 @@ impl NativeBtEngine {
         }
 
         // 2. Parallel dirty-only compact state flush under remaining shutdown budget.
-        let save_snapshots: Vec<(Arc<TorrentRuntimeEntry>, resume::CompactTorrentState)> =
-            dirty_to_save
-                .into_iter()
-                .filter(|e| e.is_dirty())
-                .map(|e| {
-                    let snap = e.to_compact_state();
-                    (e, snap)
-                })
-                .collect();
-        if !save_snapshots.is_empty() {
-            let sem = Arc::new(tokio::sync::Semaphore::new(SHUTDOWN_SAVE_CONCURRENCY));
+        if !dirty_to_save.is_empty() {
             let mut save_set = tokio::task::JoinSet::new();
-            for (entry, snapshot) in save_snapshots {
-                let sem_c = Arc::clone(&sem);
-                let resume_dir = self.cfg.resume_dir.clone();
-                save_set.spawn(async move {
-                    let Ok(_permit) = sem_c.acquire_owned().await else {
-                        return;
-                    };
-                    match tokio::task::spawn_blocking(move || {
-                        save_compact_state(&resume_dir, &snapshot)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))
-                    {
-                        Ok(()) => {
-                            let _ = entry.take_dirty();
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "failed to save compact bt resume state on shutdown");
-                        }
-                    }
-                });
-            }
             let rem = total_budget
                 .saturating_sub(started.elapsed())
                 .max(Duration::from_millis(250));
-            let _ =
-                tokio::time::timeout(rem, async { while save_set.join_next().await.is_some() {} })
-                    .await;
+            let _ = tokio::time::timeout(rem, async {
+                for entry in dirty_to_save.into_iter().filter(|e| e.is_dirty()) {
+                    if save_set.len() >= SHUTDOWN_SAVE_CONCURRENCY {
+                        let _ = save_set.join_next().await;
+                    }
+                    let snapshot = entry.to_compact_state();
+                    let resume_dir = self.cfg.resume_dir.clone();
+                    save_set.spawn(async move {
+                        match tokio::task::spawn_blocking(move || {
+                            save_compact_state(&resume_dir, &snapshot)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))
+                        {
+                            Ok(()) => {
+                                let _ = entry.take_dirty();
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "failed to save compact bt resume state on shutdown");
+                            }
+                        }
+                    });
+                }
+                while save_set.join_next().await.is_some() {}
+            })
+            .await;
             save_set.abort_all();
         }
 
@@ -8121,7 +8171,7 @@ mod tests {
     async fn parallel_bounded_flush_stopped_announces_finishes_under_3s_with_slow_trackers() {
         use axum::{routing::get, Router};
 
-        // Mock tracker that blackholes/sleeps 5s on every announce (20 * 5s = 100s serially!).
+        // Mock tracker that blackholes/sleeps 5s on every announce (80 * 5s = 400s serially!).
         let app = Router::new().route(
             "/announce",
             get(|| async {
@@ -8154,10 +8204,10 @@ mod tests {
         };
         let engine = NativeBtEngine::new(cfg, db, storage, events).unwrap();
 
-        // Insert 20 active torrents pointing to the slow 5s tracker.
+        // Exceed the 64 task limit with 80 active torrents pointing to the slow 5s tracker.
         {
             let mut guard = engine.entries.write().await;
-            for i in 0..20u8 {
+            for i in 0..80u8 {
                 let mut hash = [0u8; 20];
                 hash[0] = 0x70;
                 hash[19] = i;
@@ -8223,7 +8273,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(3),
-            "parallel bounded shutdown with 20 slow 5s trackers must finish < 3s, took {elapsed:?}"
+            "parallel bounded shutdown with 80 slow 5s trackers must finish < 3s, took {elapsed:?}"
         );
         srv.abort();
     }
@@ -8932,6 +8982,54 @@ mod tests {
             ratio_limit: None,
             seeding_time_limit_mins: None,
         }
+    }
+
+    #[tokio::test]
+    async fn inventory_stats_match_native_diagnostics_for_selected_hashes() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let engine = NativeBtEngine::new(
+            BtNativeConfig {
+                download_dir: dir.path().to_path_buf(),
+                resume_dir: dir.path().join("resume"),
+                ..Default::default()
+            },
+            db.clone(),
+            StorageEngine::new(db),
+            EventBus::default(),
+        )
+        .unwrap();
+        let mut hashes = Vec::new();
+        for name in ["first.bin", "second.bin"] {
+            let raw =
+                build_test_torrent("http://127.0.0.1:9999/announce", name, b"inventory", false);
+            let added = engine
+                .add_transfer(make_req(TransferSource::TorrentBytes(raw), None, true))
+                .await
+                .unwrap();
+            hashes.push(added.info_hash);
+        }
+        let entry = engine.entries.read().await[&hashes[0]].clone();
+        entry.tracker.lock().unwrap().record_uploaded(95);
+        let rows = engine
+            .inventory_stats(&[&hashes[0].to_ascii_uppercase(), "missing"])
+            .await;
+        assert_eq!(rows.len(), 1);
+        let projected = rows[&hashes[0]];
+        let snapshot = engine.telemetry_snapshot().await;
+        let full = snapshot
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == hashes[0])
+            .unwrap();
+        assert_eq!(projected.verified_bytes, Some(full.verified_bytes));
+        assert_eq!(projected.session_uploaded, Some(95));
+        assert_eq!(projected.session_downloaded, Some(full.session_downloaded));
+        assert_eq!(projected.total_pieces, full.total_pieces as u64);
+        assert_eq!(projected.pieces_verified, full.pieces_verified as u64);
+        assert_eq!(projected.connected_peers, Some(full.connected_peers as u64));
+        assert_eq!(projected.candidate_peers, full.candidate_peers as u64);
+        assert_eq!(projected.interval_secs, full.interval_secs);
     }
 
     #[tokio::test]
