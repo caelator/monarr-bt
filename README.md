@@ -1,16 +1,14 @@
-# `monarr-bt` (Deprecated / Archived)
+# `monarr-bt` (Experimental)
 
-[![Status: Deprecated & Archived](https://img.shields.io/badge/status-deprecated%20%26%20archived-red.svg)](#)
+![Experimental](https://img.shields.io/badge/status-experimental-orange.svg)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](#security--compliance-guarantees)
 
-> [!CAUTION]
-> **This project is deprecated and archived.** All development on `monarr-bt` has stopped.
->
-> Major private trackers declined to whitelist new standalone BitTorrent clients, so `monarr-bt` has been removed from Monarr and superseded by direct integration with official, unmodified **qBittorrent (`v5.3.1+`)**. This repository is preserved read-only for historical reference only — no further updates, bug fixes, or security patches will be published.
+`monarr-bt` is a standalone BitTorrent engine and daemon written in Rust. It includes an MCP server and an optional qBittorrent WebAPI v2 compatibility layer.
 
-**A memory-safe, BEP-27 fail-closed, pure-Rust standalone BitTorrent engine, daemon, MCP server, and qBittorrent WebAPI v2 compatibility shim (`#![forbid(unsafe_code)]`, `v0.2.0` GA).**
+> [!NOTE]
+> **This project is experimental.** Behavior and configuration may change between versions. Test with a separate profile and check your private tracker's client rules before connecting.
 
 ---
 
