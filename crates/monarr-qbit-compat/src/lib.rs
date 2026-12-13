@@ -17,7 +17,7 @@ use monarr_bt_core::{
     canonicalize_ip, is_non_public_ip, is_restricted_hostname, is_strict_whitelist_tracker_domain,
     redact_embedded_urls, redact_url_secrets, resolve_client_ip, AddTransferRequest, DeletePolicy,
     IpScopePolicy, MonarrError, Result, SecretString, TransferAction, TransferContentLayout,
-    TransferInfo, TransferSource, TransferState,
+    TransferInfo, TransferInventoryStats, TransferSource, TransferState,
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy as RedirectPolicy;
@@ -161,6 +161,13 @@ impl QbitBtPrefsPatch {
     }
 }
 
+/// Only counters required for the requested WebAPI rows, keyed by lowercase hash.
+#[derive(Default)]
+pub struct QbitInventory {
+    pub torrents: HashMap<String, TransferInventoryStats>,
+    pub dht_nodes: u64,
+}
+
 /// Backend operations required by the qBittorrent WebAPI v2 router.
 #[async_trait]
 pub trait QbitCompatBackend: Send + Sync {
@@ -225,6 +232,14 @@ pub trait QbitCompatBackend: Send + Sync {
     async fn ban_transfer_peers(&self, peers: Vec<String>) -> Result<Value>;
     async fn transfer_global_limits(&self, update: Option<Value>) -> Result<Value>;
     async fn bt_native_telemetry(&self) -> Result<Value>;
+
+    /// Existing backends can supply their diagnostic snapshot. Native engines
+    /// can avoid building the full JSON tree by projecting the requested rows.
+    async fn inventory_stats(&self, hashes: &[&str]) -> Result<QbitInventory> {
+        let telemetry = self.bt_native_telemetry().await?;
+        Ok(project_inventory(&telemetry, hashes))
+    }
+
     async fn bt_queue_prefs_get(&self) -> Result<Value>;
     async fn bt_queue_prefs_save(&self, prefs: Value) -> Result<Value>;
 }
@@ -711,14 +726,14 @@ impl MaindataDiffStore {
                 for (k, v) in categories {
                     cats_map.insert(k, v);
                 }
-                json!({
-                    "rid": next_rid,
-                    "full_update": true,
-                    "torrents": torrents_map,
-                    "categories": cats_map,
-                    "tags": tags.into_iter().collect::<Vec<_>>(),
-                    "server_state": server_state,
-                })
+                let mut body = serde_json::Map::new();
+                body.insert("rid".into(), json!(next_rid));
+                body.insert("full_update".into(), Value::Bool(true));
+                body.insert("torrents".into(), Value::Object(torrents_map));
+                body.insert("categories".into(), Value::Object(cats_map));
+                body.insert("tags".into(), json!(tags));
+                body.insert("server_state".into(), server_state);
+                Value::Object(body)
             }
         }
     }
@@ -1976,7 +1991,10 @@ fn parse_timestamp_opt(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn extract_peer_counts(detail: Option<&Value>, telem: Option<&Value>) -> (u64, u64, u64, u64) {
+fn extract_peer_counts(
+    detail: Option<&Value>,
+    telem: Option<&TransferInventoryStats>,
+) -> (u64, u64, u64, u64) {
     let mut connected_seeds: u64 = 0;
     let mut connected_leechs: u64 = 0;
     let mut had_peers_array = false;
@@ -1995,12 +2013,7 @@ fn extract_peer_counts(detail: Option<&Value>, telem: Option<&Value>) -> (u64, u
         }
     }
     if !had_peers_array {
-        if let Some(cp) = telem
-            .and_then(|t| t.get("connected_peers"))
-            .and_then(Value::as_u64)
-        {
-            connected_leechs = cp;
-        }
+        connected_leechs = telem.and_then(|t| t.connected_peers).unwrap_or(0);
     }
 
     let mut complete: u64 = 0;
@@ -2022,60 +2035,83 @@ fn extract_peer_counts(detail: Option<&Value>, telem: Option<&Value>) -> (u64, u
             }
         }
     }
-    if (complete == 0 || incomplete == 0) && telem.is_some() {
-        if let Some(announces) = telem
-            .and_then(|t| t.get("recent_announces"))
-            .and_then(Value::as_array)
-        {
-            for ann in announces.iter().rev() {
-                if complete == 0 {
-                    if let Some(s) = ann.get("seeders").and_then(Value::as_u64) {
-                        complete = s;
-                    }
-                }
-                if incomplete == 0 {
-                    if let Some(l) = ann.get("leechers").and_then(Value::as_u64) {
-                        incomplete = l;
-                    }
-                }
-                if complete > 0 && incomplete > 0 {
-                    break;
-                }
-            }
+    if let Some(stats) = telem {
+        if complete == 0 {
+            complete = stats.seeders;
+        }
+        if incomplete == 0 {
+            incomplete = stats.leechers;
         }
     }
     if complete == 0 {
         complete = connected_seeds;
     }
     if incomplete == 0 {
-        incomplete = telem
-            .and_then(|t| t.get("candidate_peers"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(connected_leechs);
+        incomplete = telem.map_or(0, |t| t.candidate_peers).max(connected_leechs);
     }
 
     (connected_seeds, connected_leechs, complete, incomplete)
 }
 
-fn extract_telemetry_torrents_map(telem: Option<&Value>) -> HashMap<String, Value> {
-    let mut map = HashMap::new();
-    if let Some(arr) = telem
-        .and_then(|v| v.get("torrents"))
-        .and_then(Value::as_array)
-    {
-        for item in arr {
-            if let Some(ih) = item.get("info_hash").and_then(Value::as_str) {
-                map.insert(ih.to_ascii_lowercase(), item.clone());
+fn project_inventory(telem: &Value, hashes: &[&str]) -> QbitInventory {
+    let wanted: BTreeSet<_> = hashes
+        .iter()
+        .map(|hash| hash.to_ascii_lowercase())
+        .collect();
+    let mut torrents = HashMap::with_capacity(wanted.len());
+    if let Some(rows) = telem.get("torrents").and_then(Value::as_array) {
+        for row in rows {
+            let Some(hash) = row.get("info_hash").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = hash.to_ascii_lowercase();
+            if !wanted.contains(&key) {
+                continue;
             }
+            let counter = |field: &str| row.get(field).and_then(Value::as_u64);
+            let latest = |field: &str| {
+                row.get("recent_announces")
+                    .and_then(Value::as_array)
+                    .and_then(|events| {
+                        events.iter().rev().find_map(|event| {
+                            event.get(field).and_then(Value::as_u64).filter(|n| *n > 0)
+                        })
+                    })
+                    .unwrap_or(0)
+            };
+            torrents.insert(
+                key,
+                TransferInventoryStats {
+                    verified_bytes: counter("verified_bytes"),
+                    connected_peers: counter("connected_peers"),
+                    candidate_peers: counter("candidate_peers").unwrap_or(0),
+                    seeders: latest("seeders"),
+                    leechers: latest("leechers"),
+                    total_pieces: counter("total_pieces").unwrap_or(0),
+                    pieces_verified: counter("pieces_verified").unwrap_or(0),
+                    piece_size: counter("piece_size").unwrap_or(0),
+                    duplicate_block_bytes: counter("duplicate_block_bytes").unwrap_or(0),
+                    session_downloaded: counter("session_downloaded"),
+                    session_uploaded: counter("session_uploaded"),
+                    interval_secs: counter("interval_secs").unwrap_or(0),
+                },
+            );
         }
     }
-    map
+    let dht_nodes = telem
+        .pointer("/counters/dht_nodes")
+        .or_else(|| telem.get("dht_nodes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    QbitInventory {
+        torrents,
+        dht_nodes,
+    }
 }
 
 async fn collect_inspect_details(
     backend: &dyn QbitCompatBackend,
-    transfers: &[TransferInfo],
+    transfers: &[&TransferInfo],
 ) -> HashMap<String, Value> {
     let mut details = HashMap::new();
     if transfers.len() > MAX_INSPECT_ENRICH_COUNT {
@@ -2090,28 +2126,25 @@ async fn collect_inspect_details(
 }
 
 fn to_qbit_torrent_json_enriched(
-    t: TransferInfo,
+    t: &TransferInfo,
     detail: Option<&Value>,
-    telem: Option<&Value>,
+    telem: Option<&TransferInventoryStats>,
 ) -> Value {
-    let state = map_qbit_state(&t);
+    let state = map_qbit_state(t);
     let save_path_str = t.save_path.to_string_lossy().to_string();
     let content_path = detail
         .and_then(|d| d.get("content_path"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| compute_content_path(&t));
-    let completed = telem
-        .and_then(|v| v.get("verified_bytes"))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            if t.progress >= 1.0 {
-                t.total_bytes
-            } else {
-                t.downloaded_bytes.min(t.total_bytes)
-            }
-        });
+        .unwrap_or_else(|| compute_content_path(t));
+    let completed = telem.and_then(|v| v.verified_bytes).unwrap_or_else(|| {
+        if t.progress >= 1.0 {
+            t.total_bytes
+        } else {
+            t.downloaded_bytes.min(t.total_bytes)
+        }
+    });
     let amount_left = t.total_bytes.saturating_sub(completed);
     let eta = compute_eta(amount_left, t.download_rate_bps, t.progress);
     let last_activity = detail
@@ -2210,7 +2243,10 @@ fn to_qbit_torrent_json_enriched(
     obj.insert("infohash_v2".into(), json!(infohash_v2));
     obj.insert("name".into(), json!(t.name));
     obj.insert("state".into(), json!(state));
-    obj.insert("category".into(), json!(t.category.unwrap_or_default()));
+    obj.insert(
+        "category".into(),
+        json!(t.category.as_deref().unwrap_or_default()),
+    );
     obj.insert("tags".into(), json!(t.tags.join(", ")));
     obj.insert("save_path".into(), json!(save_path_str));
     obj.insert("content_path".into(), json!(content_path));
@@ -2256,6 +2292,26 @@ fn to_qbit_torrent_json_enriched(
     Value::Object(obj)
 }
 
+/// Serialize one row at a time into Axum's response buffer. A full list must
+/// not retain a separate 40-field JSON object for every torrent.
+struct InventoryPage<'a> {
+    rows: &'a [&'a TransferInfo],
+    details: &'a HashMap<String, Value>,
+    stats: &'a QbitInventory,
+}
+
+impl Serialize for InventoryPage<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.rows.iter().map(|t| {
+            let key = t.info_hash.to_ascii_lowercase();
+            to_qbit_torrent_json_enriched(t, self.details.get(&key), self.stats.torrents.get(&key))
+        }))
+    }
+}
+
 async fn qbit_torrents_info(
     State(st): State<QbitRouterState>,
     uri: axum::http::Uri,
@@ -2291,7 +2347,7 @@ async fn qbit_torrents_info(
         }
     });
 
-    let mut filtered: Vec<TransferInfo> = cached
+    let mut filtered: Vec<&TransferInfo> = cached
         .iter()
         .filter(|t| {
             if let Some(ref cat) = q.category {
@@ -2347,7 +2403,6 @@ async fn qbit_torrents_info(
             }
             true
         })
-        .cloned()
         .collect();
 
     if let Some(ref sort_key) = q.sort {
@@ -2376,21 +2431,24 @@ async fn qbit_torrents_info(
         Some(off) => usize::try_from(off).unwrap_or(usize::MAX),
         None => 0,
     };
-    let paged: Vec<TransferInfo> = match q.limit {
-        Some(limit) if limit > 0 => filtered.into_iter().skip(start).take(limit).collect(),
-        _ => filtered.into_iter().skip(start).collect(),
+    let paged = &filtered[start.min(total)..];
+    let paged = match q.limit {
+        Some(limit) if limit > 0 => &paged[..limit.min(paged.len())],
+        _ => paged,
     };
-    let telem_val = st.backend.bt_native_telemetry().await.ok();
-    let telem_map = extract_telemetry_torrents_map(telem_val.as_ref());
-    let detail_map = collect_inspect_details(st.backend.as_ref(), &paged).await;
-    let out: Vec<Value> = paged
-        .into_iter()
-        .map(|t| {
-            let key = t.info_hash.to_ascii_lowercase();
-            to_qbit_torrent_json_enriched(t, detail_map.get(&key), telem_map.get(&key))
-        })
-        .collect();
-    Json(Value::Array(out)).into_response()
+    let hashes: Vec<_> = paged.iter().map(|t| t.info_hash.as_str()).collect();
+    let stats = st
+        .backend
+        .inventory_stats(&hashes)
+        .await
+        .unwrap_or_default();
+    let details = collect_inspect_details(st.backend.as_ref(), paged).await;
+    Json(InventoryPage {
+        rows: paged,
+        details: &details,
+        stats: &stats,
+    })
+    .into_response()
 }
 
 #[derive(Default, Debug)]
@@ -3282,25 +3340,17 @@ async fn resolve_piece_geometry(
     hash: &str,
     total_size: u64,
     detail: Option<&Value>,
-    telem: Option<&Value>,
+    telem: Option<&TransferInventoryStats>,
 ) -> (u64, u64, u64) {
     let mut pieces_num = detail
         .and_then(|d| d.get("pieces_num"))
         .and_then(Value::as_u64)
-        .or_else(|| {
-            telem
-                .and_then(|t| t.get("total_pieces"))
-                .and_then(Value::as_u64)
-        })
+        .or_else(|| telem.map(|t| t.total_pieces))
         .unwrap_or(0);
     let mut pieces_have = detail
         .and_then(|d| d.get("pieces_have"))
         .and_then(Value::as_u64)
-        .or_else(|| {
-            telem
-                .and_then(|t| t.get("pieces_verified"))
-                .and_then(Value::as_u64)
-        })
+        .or_else(|| telem.map(|t| t.pieces_verified))
         .unwrap_or(0);
     if pieces_num == 0 {
         if let Some(ref b) = bridge.0 {
@@ -3316,12 +3366,7 @@ async fn resolve_piece_geometry(
         .and_then(|d| d.get("piece_size"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0)
-        .or_else(|| {
-            telem
-                .and_then(|t| t.get("piece_size"))
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-        })
+        .or_else(|| telem.map(|t| t.piece_size).filter(|&n| n > 0))
         .unwrap_or_else(|| infer_piece_size(total_size, pieces_num));
     (piece_size, pieces_have, pieces_num)
 }
@@ -3371,9 +3416,12 @@ async fn qbit_torrents_files(
         }
     });
 
-    let telem_val = st.backend.bt_native_telemetry().await.ok();
-    let telem_map = extract_telemetry_torrents_map(telem_val.as_ref());
-    let telem_entry = telem_map.get(&hash.to_ascii_lowercase());
+    let stats = st
+        .backend
+        .inventory_stats(&[&hash])
+        .await
+        .unwrap_or_default();
+    let telem_entry = stats.torrents.get(&hash.to_ascii_lowercase());
 
     match st.backend.inspect_transfer(&hash).await {
         Ok(detail) => {
@@ -3685,9 +3733,12 @@ async fn qbit_torrents_properties(
         Err(e) => return monarr_err_response(&e),
     };
 
-    let telem_val = st.backend.bt_native_telemetry().await.ok();
-    let telem_map = extract_telemetry_torrents_map(telem_val.as_ref());
-    let telem_entry = telem_map.get(&hash.to_ascii_lowercase());
+    let stats = st
+        .backend
+        .inventory_stats(&[&hash])
+        .await
+        .unwrap_or_default();
+    let telem_entry = stats.torrents.get(&hash.to_ascii_lowercase());
     let settings = st.backend.runtime_settings().await.ok();
 
     let save_path = info_val
@@ -3753,8 +3804,7 @@ async fn qbit_torrents_properties(
         seeding_time
     };
     let completed_bytes = telem_entry
-        .and_then(|v| v.get("verified_bytes"))
-        .and_then(Value::as_u64)
+        .and_then(|v| v.verified_bytes)
         .unwrap_or_else(|| {
             if progress >= 1.0 {
                 total_size
@@ -3781,29 +3831,17 @@ async fn qbit_torrents_properties(
         .and_then(|d| d.get("peers"))
         .and_then(Value::as_array)
         .map(|a| a.len() as u64)
-        .or_else(|| {
-            telem_entry
-                .and_then(|t| t.get("connected_peers"))
-                .and_then(Value::as_u64)
-        })
+        .or_else(|| telem_entry.and_then(|t| t.connected_peers))
         .unwrap_or(seeds.saturating_add(leechs));
     let nb_connections_limit = settings.map(|s| s.max_peers_per_torrent).unwrap_or(100);
-    let total_wasted = telem_entry
-        .and_then(|t| t.get("duplicate_block_bytes"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let total_wasted = telem_entry.map(|t| t.duplicate_block_bytes).unwrap_or(0);
     let total_dl_session = telem_entry
-        .and_then(|t| t.get("session_downloaded"))
-        .and_then(Value::as_u64)
+        .and_then(|t| t.session_downloaded)
         .unwrap_or(total_dl);
     let total_ul_session = telem_entry
-        .and_then(|t| t.get("session_uploaded"))
-        .and_then(Value::as_u64)
+        .and_then(|t| t.session_uploaded)
         .unwrap_or(total_ul);
-    let reannounce = telem_entry
-        .and_then(|t| t.get("interval_secs"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let reannounce = telem_entry.map(|t| t.interval_secs).unwrap_or(0);
     let dl_speed_avg = if time_elapsed > 0 && total_dl > 0 {
         total_dl / time_elapsed
     } else {
@@ -4658,17 +4696,15 @@ async fn qbit_sync_maindata(
     let settings = st.backend.runtime_settings().await.unwrap_or_default();
     let download_dir = PathBuf::from(settings.download_dir);
     let free_space_on_disk = available_disk_bytes_cached(download_dir).await;
-    let telem_val = st.backend.bt_native_telemetry().await.ok();
-    let telem_map = extract_telemetry_torrents_map(telem_val.as_ref());
-    let detail_map = collect_inspect_details(st.backend.as_ref(), &list).await;
-    let dht_nodes = telem_val
-        .as_ref()
-        .and_then(|v| {
-            v.pointer("/counters/dht_nodes")
-                .or_else(|| v.get("dht_nodes"))
-        })
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let hashes: Vec<_> = list.iter().map(|t| t.info_hash.as_str()).collect();
+    let stats = st
+        .backend
+        .inventory_stats(&hashes)
+        .await
+        .unwrap_or_default();
+    let rows: Vec<_> = list.iter().collect();
+    let detail_map = collect_inspect_details(st.backend.as_ref(), &rows).await;
+    let dht_nodes = stats.dht_nodes;
     let mut torrents_map: HashMap<String, Value> = HashMap::with_capacity(list.len());
     let mut dl_speed_sum: u64 = 0;
     let mut up_speed_sum: u64 = 0;
@@ -4679,7 +4715,7 @@ async fn qbit_sync_maindata(
         let key = t.info_hash.to_ascii_lowercase();
         torrents_map.insert(
             t.info_hash.clone(),
-            to_qbit_torrent_json_enriched(t.clone(), detail_map.get(&key), telem_map.get(&key)),
+            to_qbit_torrent_json_enriched(t, detail_map.get(&key), stats.torrents.get(&key)),
         );
     }
 
@@ -7700,6 +7736,63 @@ mod tests {
         assert_eq!(denied_res.status(), StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn qbit_inventory_preserves_telemetry_fallback_on_bulk_pages() {
+        let backend = Arc::new(MockQbitBackend::new(
+            std::env::temp_dir(),
+            Some("secret-pw"),
+        ));
+        let first = {
+            let mut list = backend.transfers.lock().unwrap();
+            let first = list[0].clone();
+            for idx in 1..=MAX_INSPECT_ENRICH_COUNT {
+                let mut row = first.clone();
+                row.info_hash = format!("{idx:040x}");
+                list.push(row);
+            }
+            first
+        };
+        *backend.telemetry.lock().unwrap() = Some(json!({
+            "counters": {"dht_nodes": 7},
+            "torrents": [
+                {"info_hash": first.info_hash.to_ascii_uppercase(),
+                 "verified_bytes": 123, "connected_peers": 6, "candidate_peers": 9,
+                 "recent_announces": [
+                     {"seeders": 8, "leechers": 3}, {"seeders": 0, "leechers": 12}
+                 ]},
+                {"info_hash": "not-in-page", "verified_bytes": 42}
+            ]
+        }));
+        let selected = backend.inventory_stats(&[&first.info_hash]).await.unwrap();
+        assert_eq!(selected.torrents.len(), 1);
+        assert_eq!(selected.dht_nodes, 7);
+        let (app, _) = build_test_app(backend, None);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/torrents/info")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let rows: Vec<Value> = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 128_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), MAX_INSPECT_ENRICH_COUNT + 1);
+        assert_eq!(rows[0]["completed"], 123);
+        assert_eq!(rows[0]["num_leechs"], 6);
+        assert_eq!(rows[0]["num_complete"], 8);
+        assert_eq!(rows[0]["num_incomplete"], 12);
+        assert_eq!(rows[1]["completed"], first.total_bytes);
+        assert_eq!(rows[1]["num_incomplete"], 0);
     }
 
     #[tokio::test]

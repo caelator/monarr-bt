@@ -249,6 +249,24 @@ pub struct TransferFile {
     pub priority: TransferFilePriority,
 }
 
+/// Small live projection for inventory and properties requests. Missing counters
+/// allow backends with partial telemetry to defer to the transfer snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TransferInventoryStats {
+    pub verified_bytes: Option<u64>,
+    pub connected_peers: Option<u64>,
+    pub candidate_peers: u64,
+    pub seeders: u64,
+    pub leechers: u64,
+    pub total_pieces: u64,
+    pub pieces_verified: u64,
+    pub piece_size: u64,
+    pub duplicate_block_bytes: u64,
+    pub session_downloaded: Option<u64>,
+    pub session_uploaded: Option<u64>,
+    pub interval_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferInfo {
     pub id: String,
