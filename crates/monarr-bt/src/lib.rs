@@ -1954,39 +1954,38 @@ impl NativeBtEngine {
 
         // 1. Parallel bounded stopped + parked-stop announces under global shutdown budget.
         if !to_flush.is_empty() {
-            let sem = Arc::new(tokio::sync::Semaphore::new(SHUTDOWN_ANNOUNCE_CONCURRENCY));
+            // Bound allocations as well as I/O. Admit work before creating large futures.
             let per_entry_cap = total_budget.min(Duration::from_secs(4));
             let mut join_set = tokio::task::JoinSet::new();
-            for (entry, is_active, needs_stop_announce) in to_flush {
-                let sem_c = Arc::clone(&sem);
-                let coord = self.coordinator.clone();
-                join_set.spawn(async move {
-                    let Ok(_permit) = sem_c.acquire_owned().await else {
-                        return;
-                    };
-                    let meta = entry.metainfo_arc();
-                    let _ = tokio::time::timeout(per_entry_cap, async {
-                        entry.cancel_pending_stop();
-                        if is_active {
-                            coord.stop_swarm(&entry, true).await;
-                        } else if needs_stop_announce {
-                            let _ = coord
-                                .announce_event(&entry, AnnounceEvent::Stopped, true)
-                                .await;
-                        }
-                        coord.deliver_parked_stops(&entry, &meta, port, None).await;
-                    })
-                    .await;
-                    let status = entry.tracker_status.lock().ok().and_then(|g| g.clone());
-                    info!(
-                        info_hash = %meta.info_hash_v1_hex,
-                        status = ?status,
-                        "flushed shutdown stopped announce"
-                    );
-                });
-            }
             let announce_budget = total_budget.saturating_mul(3) / 4;
             let _ = tokio::time::timeout(announce_budget.max(Duration::from_millis(200)), async {
+                for (entry, is_active, needs_stop_announce) in to_flush {
+                    if join_set.len() >= SHUTDOWN_ANNOUNCE_CONCURRENCY {
+                        let _ = join_set.join_next().await;
+                    }
+                    let coord = self.coordinator.clone();
+                    join_set.spawn(async move {
+                        let meta = entry.metainfo_arc();
+                        let _ = tokio::time::timeout(per_entry_cap, async {
+                            entry.cancel_pending_stop();
+                            if is_active {
+                                coord.stop_swarm(&entry, true).await;
+                            } else if needs_stop_announce {
+                                let _ = coord
+                                    .announce_event(&entry, AnnounceEvent::Stopped, true)
+                                    .await;
+                            }
+                            coord.deliver_parked_stops(&entry, &meta, port, None).await;
+                        })
+                        .await;
+                        let status = entry.tracker_status.lock().ok().and_then(|g| g.clone());
+                        info!(
+                            info_hash = %meta.info_hash_v1_hex,
+                            status = ?status,
+                            "flushed shutdown stopped announce"
+                        );
+                    });
+                }
                 while join_set.join_next().await.is_some() {}
             })
             .await;
@@ -1994,46 +1993,37 @@ impl NativeBtEngine {
         }
 
         // 2. Parallel dirty-only compact state flush under remaining shutdown budget.
-        let save_snapshots: Vec<(Arc<TorrentRuntimeEntry>, resume::CompactTorrentState)> =
-            dirty_to_save
-                .into_iter()
-                .filter(|e| e.is_dirty())
-                .map(|e| {
-                    let snap = e.to_compact_state();
-                    (e, snap)
-                })
-                .collect();
-        if !save_snapshots.is_empty() {
-            let sem = Arc::new(tokio::sync::Semaphore::new(SHUTDOWN_SAVE_CONCURRENCY));
+        if !dirty_to_save.is_empty() {
             let mut save_set = tokio::task::JoinSet::new();
-            for (entry, snapshot) in save_snapshots {
-                let sem_c = Arc::clone(&sem);
-                let resume_dir = self.cfg.resume_dir.clone();
-                save_set.spawn(async move {
-                    let Ok(_permit) = sem_c.acquire_owned().await else {
-                        return;
-                    };
-                    match tokio::task::spawn_blocking(move || {
-                        save_compact_state(&resume_dir, &snapshot)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))
-                    {
-                        Ok(()) => {
-                            let _ = entry.take_dirty();
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "failed to save compact bt resume state on shutdown");
-                        }
-                    }
-                });
-            }
             let rem = total_budget
                 .saturating_sub(started.elapsed())
                 .max(Duration::from_millis(250));
-            let _ =
-                tokio::time::timeout(rem, async { while save_set.join_next().await.is_some() {} })
-                    .await;
+            let _ = tokio::time::timeout(rem, async {
+                for entry in dirty_to_save.into_iter().filter(|e| e.is_dirty()) {
+                    if save_set.len() >= SHUTDOWN_SAVE_CONCURRENCY {
+                        let _ = save_set.join_next().await;
+                    }
+                    let snapshot = entry.to_compact_state();
+                    let resume_dir = self.cfg.resume_dir.clone();
+                    save_set.spawn(async move {
+                        match tokio::task::spawn_blocking(move || {
+                            save_compact_state(&resume_dir, &snapshot)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))
+                        {
+                            Ok(()) => {
+                                let _ = entry.take_dirty();
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "failed to save compact bt resume state on shutdown");
+                            }
+                        }
+                    });
+                }
+                while save_set.join_next().await.is_some() {}
+            })
+            .await;
             save_set.abort_all();
         }
 
@@ -8181,7 +8171,7 @@ mod tests {
     async fn parallel_bounded_flush_stopped_announces_finishes_under_3s_with_slow_trackers() {
         use axum::{routing::get, Router};
 
-        // Mock tracker that blackholes/sleeps 5s on every announce (20 * 5s = 100s serially!).
+        // Mock tracker that blackholes/sleeps 5s on every announce (80 * 5s = 400s serially!).
         let app = Router::new().route(
             "/announce",
             get(|| async {
@@ -8214,10 +8204,10 @@ mod tests {
         };
         let engine = NativeBtEngine::new(cfg, db, storage, events).unwrap();
 
-        // Insert 20 active torrents pointing to the slow 5s tracker.
+        // Exceed the 64 task limit with 80 active torrents pointing to the slow 5s tracker.
         {
             let mut guard = engine.entries.write().await;
-            for i in 0..20u8 {
+            for i in 0..80u8 {
                 let mut hash = [0u8; 20];
                 hash[0] = 0x70;
                 hash[19] = i;
@@ -8283,7 +8273,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(3),
-            "parallel bounded shutdown with 20 slow 5s trackers must finish < 3s, took {elapsed:?}"
+            "parallel bounded shutdown with 80 slow 5s trackers must finish < 3s, took {elapsed:?}"
         );
         srv.abort();
     }
