@@ -265,7 +265,8 @@ impl PeerHotState {
 
     fn backoff_reqq(&self, current_in_flight: usize) {
         let cur = self.peer_reqq.load(Ordering::Relaxed);
-        let floor = MIN_ADAPTIVE_REQQ;
+        // Never increase a small queue explicitly advertised by the peer.
+        let floor = MIN_ADAPTIVE_REQQ.min(cur);
         let shrunk = ((cur.saturating_mul(3)) / 4).max(floor);
         let target = if current_in_flight > 0 {
             shrunk.min((current_in_flight as u32).max(floor))
@@ -4509,18 +4510,12 @@ impl SwarmCoordinator {
             .max_pending_uploads_per_peer
             .load(Ordering::Relaxed) as usize)
             .clamp(16, 256);
-        let (ctrl_cap, msg_cap, writer_cap, reader_cap, scratch_cap) = if lean_buffers {
+        let (ctrl_cap, msg_cap, writer_cap, reader_cap) = if lean_buffers {
             // Writer buffer >= 32 KiB even in lean mode so a 13 B Piece header + 16 KiB block
             // (16,397 B) coalesces in one write without small-packet header splits.
-            (256, 32, 32 * 1024, 16 * 1024, 24 * 1024)
+            (256, 32, 32 * 1024, 16 * 1024)
         } else {
-            (
-                max_depth_dial.max(1024),
-                128,
-                32 * 1024,
-                64 * 1024,
-                32 * 1024,
-            )
+            (max_depth_dial.max(1024), 128, 32 * 1024, 64 * 1024)
         };
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<OutboundWireItem>(ctrl_cap);
         let (piece_tx, mut piece_rx) = mpsc::channel::<OutboundWireItem>(piece_tx_cap);
@@ -4691,6 +4686,7 @@ impl SwarmCoordinator {
                     }
                 }
             };
+            let mut batch = Vec::with_capacity(MAX_WRITER_DRAIN_BATCH);
             loop {
                 let first_item = tokio::select! {
                     biased;
@@ -4704,7 +4700,6 @@ impl SwarmCoordinator {
                         None => break,
                     },
                 };
-                let mut batch: Vec<OutboundWireItem> = Vec::with_capacity(MAX_WRITER_DRAIN_BATCH);
                 batch.push(first_item);
                 while batch.len() < MAX_WRITER_DRAIN_BATCH {
                     if let Ok(c) = ctrl_rx.try_recv() {
@@ -4718,7 +4713,7 @@ impl SwarmCoordinator {
                 let mut buffered_upload_bytes: u64 = 0;
                 let mut buffered_pieces: u64 = 0;
                 let mut write_failed = false;
-                for item in batch {
+                for item in batch.drain(..) {
                     let item_bytes = item.upload_payload_bytes;
                     let item_pieces = u64::from(item_bytes > 0);
                     let prev_buf_len = writer.buffer().len();
@@ -4772,7 +4767,7 @@ impl SwarmCoordinator {
         let reader_cancel = peer_cancel.clone();
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::with_capacity(reader_cap, read_half);
-            let mut scratch = BytesMut::with_capacity(scratch_cap);
+            let mut scratch = BytesMut::with_capacity(64);
             loop {
                 let msg_res = tokio::select! {
                     _ = reader_cancel.cancelled() => break,
@@ -5197,15 +5192,14 @@ impl SwarmCoordinator {
         last_pex_rx: &mut Option<Instant>,
         defer_piece_pump: bool,
     ) -> bool {
-        let meta = entry.metainfo_arc();
-        let policy = entry.policy();
-        let piece_count = entry.total_piece_count();
         match msg {
             PeerMessage::KeepAlive
             | PeerMessage::Port(_)
             | PeerMessage::SuggestPiece(_)
             | PeerMessage::AllowedFast(_) => {}
             PeerMessage::Extended { ext_id, payload } => {
+                let meta = entry.metainfo_arc();
+                let policy = entry.policy();
                 // Layer 1-3 BTN guard: strictly drop all BEP-10 frames when disabled, not compiled, or in strict mode.
                 if !crate::PUBLIC_DISCOVERY_COMPILED
                     || !policy.bep10_enabled
@@ -5245,10 +5239,7 @@ impl SwarmCoordinator {
                             if let Some(p) = peers.get(&peer_key) {
                                 if let Some(reqq) = hs.reqq {
                                     p.peer_reqq.store(
-                                        reqq.clamp(
-                                            MIN_PIPELINE_DEPTH as u32,
-                                            MAX_PIPELINE_DEPTH as u32,
-                                        ),
+                                        reqq.min(MAX_PIPELINE_DEPTH as u32),
                                         Ordering::Relaxed,
                                     );
                                 }
@@ -5267,7 +5258,7 @@ impl SwarmCoordinator {
                         if got_ut_meta && entry.is_fetching_metadata() {
                             self.pump_metadata_requests(entry);
                         }
-                        if got_reqq && piece_count > 0 {
+                        if got_reqq && entry.total_piece_count() > 0 {
                             self.pump_requests(
                                 entry,
                                 peer_key,
@@ -5386,10 +5377,9 @@ impl SwarmCoordinator {
                         }
                     }
                 }
-                #[cfg(not(feature = "bt-public-discovery"))]
-                let _ = piece_count;
             }
             PeerMessage::Bitfield(raw) => {
+                let piece_count = entry.total_piece_count();
                 if piece_count == 0 {
                     if raw.len() <= 64 * 1024 {
                         *pending_wire_bf = Some(PendingPeerBitfield::Bitfield(raw));
@@ -5410,6 +5400,7 @@ impl SwarmCoordinator {
                 self.pump_requests(entry, peer_key, hot, local_peer_bf, tx, in_flight_map, true);
             }
             PeerMessage::HaveAll => {
+                let piece_count = entry.total_piece_count();
                 if piece_count == 0 {
                     *pending_wire_bf = Some(PendingPeerBitfield::HaveAll);
                     return true;
@@ -5423,6 +5414,7 @@ impl SwarmCoordinator {
                 self.pump_requests(entry, peer_key, hot, local_peer_bf, tx, in_flight_map, true);
             }
             PeerMessage::HaveNone => {
+                let piece_count = entry.total_piece_count();
                 if piece_count == 0 {
                     *pending_wire_bf = Some(PendingPeerBitfield::HaveNone);
                     return true;
@@ -5432,6 +5424,7 @@ impl SwarmCoordinator {
                 self.update_peer_bitfield(entry, peer_key, empty, tx);
             }
             PeerMessage::Have(idx) => {
+                let piece_count = entry.total_piece_count();
                 if piece_count == 0 {
                     if pending_haves.len() < 4096 {
                         pending_haves.push(idx);
@@ -5651,36 +5644,32 @@ impl SwarmCoordinator {
                 let ent_meta = entry.metainfo_arc();
                 let ent_map = entry.piece_map_arc();
                 let prios_arc = entry.file_priorities_arc();
-                // Avoid cloning `Vec<TransferFilePriority>` on every 16 KiB upload block when no
-                // files are skipped (`DoNotDownload`).
-                let opt_prios = prios_arc
-                    .contains(&TransferFilePriority::DoNotDownload)
-                    .then(|| prios_arc.to_vec());
-
-                // Inline `BlockCache` hit fast-path: `read_block_with_partfile` resolves cache hits
-                // synchronously on its first poll without spawning a blocking task.
-                struct NoopWake;
-                impl std::task::Wake for NoopWake {
-                    fn wake(self: Arc<Self>) {}
-                }
+                let has_skipped = prios_arc.contains(&TransferFilePriority::DoNotDownload);
+                let partfile = has_skipped.then(|| {
+                    (
+                        Arc::clone(&self.partfile),
+                        ent_meta.info_hash_v1_hex.clone(),
+                    )
+                });
+                let opt_prios = has_skipped.then_some(prios_arc);
                 let disk = self.disk.clone();
-                let partfile = Arc::clone(&self.partfile);
                 let info_hash_v1 = ent_meta.info_hash_v1;
-                let info_hash_v1_hex = ent_meta.info_hash_v1_hex.clone();
+
+                // Cache hits resolve on the first poll. If pending, the spawned task
+                // polls again with its own waker.
                 let mut read_fut = Box::pin(async move {
-                    disk.read_block_with_partfile(
+                    disk.read_block_shared(
                         info_hash_v1,
                         ent_map,
                         index,
                         begin,
                         length,
                         opt_prios,
-                        Some((partfile, info_hash_v1_hex)),
+                        partfile,
                     )
                     .await
                 });
-                let waker = std::task::Waker::from(Arc::new(NoopWake));
-                let mut cx = std::task::Context::from_waker(&waker);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 match std::future::Future::poll(read_fut.as_mut(), &mut cx) {
                     std::task::Poll::Ready(Ok(block)) => {
                         if !req_cancel.is_cancelled()
@@ -5845,7 +5834,7 @@ impl SwarmCoordinator {
                         "unsolicited_piece_rejected",
                         "warn",
                         Some(addr.ip()),
-                        Some(&meta.info_hash_v1_hex),
+                        Some(&entry.metainfo_arc().info_hash_v1_hex),
                         format!("rejected unsolicited Piece({index}, {begin}, len={len})"),
                     );
                     return false;
@@ -6751,7 +6740,7 @@ impl SwarmCoordinator {
         let max_depth_dial =
             (self.dials.max_pipeline_depth.load(Ordering::Relaxed) as usize).clamp(256, 1536);
         let max_reqq = hot.peer_reqq.load(Ordering::Relaxed) as usize;
-        let max_cap = max_reqq.clamp(MIN_ADAPTIVE_REQQ as usize, max_depth_dial) as u64;
+        let max_cap = max_reqq.min(max_depth_dial) as u64;
         let rtt_ms = hot.effective_rtt_ms();
         let (target_depth, clamped_by_reqq) =
             compute_bdp_target_depth(rate_bps, rtt_ms, min_depth, max_cap);
@@ -6779,8 +6768,20 @@ impl SwarmCoordinator {
         if current_in_flight >= target_depth {
             return 0;
         }
-        let room = target_depth - current_in_flight;
-        let swarm_rate_bps = entry.dl_meter.rate_bps();
+        // Selection immediately reserves the blocks in the picker. Avoid
+        // reserving more than the writer can accept at this point.
+        let room = (target_depth - current_in_flight).min(tx.capacity());
+        if room == 0 || tx.is_closed() {
+            return 0;
+        }
+        // The torrent meter starts before the peer meter. Around a window
+        // boundary their rates can differ enough to defer a whole piece to
+        // a faster peer that doesn't exist, starving the only source.
+        let swarm_rate_bps = if entry.connected_peers_count() == 1 {
+            rate_bps
+        } else {
+            entry.dl_meter.rate_bps()
+        };
         let now = Instant::now();
         let (reqs, timeout_cancels, wanted_complete) = match entry.picker.lock() {
             Ok(mut pk) => {
@@ -6805,7 +6806,7 @@ impl SwarmCoordinator {
             self.send_cancels_simple(entry, c_idx, c_begin, c_len, &[cp_key]);
         }
         let mut pushed = 0usize;
-        for r in reqs {
+        for r in &reqs {
             if tx
                 .try_send(OutboundWireItem::control(PeerMessage::Request {
                     index: r.index,
@@ -6817,6 +6818,13 @@ impl SwarmCoordinator {
                 in_flight_map.insert((r.index, r.begin), (now, r.length));
                 pushed += 1;
             } else {
+                // Cancels above and concurrent control messages take priority.
+                // Allow the next pump to select every unsent block immediately.
+                if let Ok(mut pk) = entry.picker.lock() {
+                    for unsent in &reqs[pushed..] {
+                        pk.on_request_rejected(peer_key, unsent.index, unsent.begin);
+                    }
+                }
                 self.telemetry
                     .tx_channel_full_drops
                     .fetch_add(1, Ordering::Relaxed);
@@ -6990,6 +6998,14 @@ mod tests {
         dir: &std::path::Path,
         piece_hashes: &[[u8; 20]],
     ) -> TorrentRuntimeEntry {
+        dummy_runtime_entry_with_piece_len(dir, piece_hashes, 16_384)
+    }
+
+    fn dummy_runtime_entry_with_piece_len(
+        dir: &std::path::Path,
+        piece_hashes: &[[u8; 20]],
+        piece_len: i64,
+    ) -> TorrentRuntimeEntry {
         let piece_count = piece_hashes.len();
         let pieces: Vec<u8> = piece_hashes
             .iter()
@@ -6998,7 +7014,7 @@ mod tests {
         let mut info = std::collections::BTreeMap::new();
         info.insert(
             b"length".to_vec(),
-            crate::bencode::BencodeValue::Int((piece_count as i64) * 16_384),
+            crate::bencode::BencodeValue::Int((piece_count as i64) * piece_len),
         );
         info.insert(
             b"name".to_vec(),
@@ -7006,7 +7022,7 @@ mod tests {
         );
         info.insert(
             b"piece length".to_vec(),
-            crate::bencode::BencodeValue::Int(16_384),
+            crate::bencode::BencodeValue::Int(piece_len),
         );
         info.insert(
             b"pieces".to_vec(),
@@ -9243,6 +9259,119 @@ mod tests {
         };
         hot.backoff_reqq(100);
         assert!(hot.peer_reqq.load(Ordering::Relaxed) <= 100);
+
+        for advertised in [0, 1, 8] {
+            hot.peer_reqq.store(advertised, Ordering::Relaxed);
+            hot.backoff_reqq(0);
+            let limit = hot.peer_reqq.load(Ordering::Relaxed);
+            assert!(limit <= advertised);
+            assert_eq!(
+                compute_bdp_target_depth(0, 20.0, 48, u64::from(limit)).0,
+                limit as usize
+            );
+        }
+    }
+
+    fn unchoked_hot_state(peer: &PeerHandle) -> PeerHotState {
+        PeerHotState {
+            dl_meter: Arc::clone(&peer.dl_meter),
+            peer_reqq: Arc::clone(&peer.peer_reqq),
+            last_block_rx_ms: Arc::clone(&peer.last_block_rx_ms),
+            downloaded: Arc::clone(&peer.downloaded_from_peer),
+            in_flight_blocks: Arc::new(AtomicU32::new(0)),
+            connect_rtt_ms: None,
+            ewma_rtt_ms: None,
+            peer_choking: false,
+            choked_since: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sole_peer_keeps_downloading_when_rate_windows_are_out_of_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry_with_piece_len(
+            dir.path(),
+            &[[0xAB; 20]; 2],
+            1024 * 1024,
+        ));
+        let coord = make_test_coord(dir.path());
+        let (tx, _rx) = mpsc::channel(8);
+        let peer = make_test_peer_handle(1, "192.0.2.1", 2, true, tx.clone());
+        let hot = unchoked_hot_state(&peer);
+        entry.peers.lock().unwrap().insert(1, peer);
+        entry.set_connected_peers_count(1);
+        let bf = Bitfield::full(2);
+        entry.picker.lock().unwrap().on_peer_bitfield(&bf);
+
+        // The torrent has crossed its first 500 ms window, but the newer peer
+        // meter still reports the rate inferred from the first 16 KiB block.
+        for meter in [&entry.dl_meter, &hot.dl_meter] {
+            meter.record_at(u64::from(BLOCK_SIZE), 0);
+        }
+        entry.dl_meter.record_at(1 << 30, 500);
+        hot.dl_meter.record_at(1 << 30, 499);
+        assert!(entry.dl_meter.rate_bps() > hot.dl_meter.rate_bps() * 2);
+        let mut in_flight = HashMap::new();
+        let pushed = coord.pump_requests(&entry, 1, &hot, &bf, &tx, &mut in_flight, true);
+        assert_eq!(pushed, 8);
+    }
+
+    #[tokio::test]
+    async fn pump_preserves_cancels_and_releases_unsent_requests_when_queue_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry_with_hashes(
+            dir.path(),
+            &[[0xAB; 20]; 5],
+        ));
+        let coord = make_test_coord(dir.path());
+        let (tx, mut rx) = mpsc::channel(3);
+        let peer = make_test_peer_handle(1, "192.0.2.1", 5, true, tx.clone());
+        let hot = unchoked_hot_state(&peer);
+        entry.peers.lock().unwrap().insert(1, peer);
+        let bf = Bitfield::full(5);
+        let mut priorities = vec![1; 5];
+        {
+            let mut pk = entry.picker.lock().unwrap();
+            pk.on_peer_bitfield(&bf);
+            let old = pk.next_requests(1, &bf, 2, Instant::now());
+            assert_eq!(old.len(), 2);
+            for req in old {
+                priorities[req.index as usize] = 0;
+            }
+            pk.set_piece_priorities(priorities.clone());
+        }
+        let mut in_flight = HashMap::new();
+        let pump = |map: &mut _| coord.pump_requests(&entry, 1, &hot, &bf, &tx, map, true);
+        // A full writer must leave pending cancels in the picker.
+        for _ in 0..3 {
+            tx.try_send(OutboundWireItem::control(PeerMessage::KeepAlive))
+                .unwrap();
+        }
+        assert_eq!(pump(&mut in_flight), 0);
+        for _ in 0..3 {
+            assert_eq!(rx.try_recv().unwrap().msg, PeerMessage::KeepAlive);
+        }
+        // The two cancels occupy slots after selection, leaving only one
+        // request writable. Both unsent blocks must be eligible immediately.
+        assert_eq!(pump(&mut in_flight), 1);
+        for _ in 0..2 {
+            assert!(
+                matches!(rx.try_recv().unwrap().msg, PeerMessage::Cancel { index, .. } if priorities[index as usize] == 0)
+            );
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap().msg,
+            PeerMessage::Request { .. }
+        ));
+        hot.peer_reqq.store(2, Ordering::Relaxed);
+        assert_eq!(pump(&mut in_flight), 1);
+        assert_eq!(pump(&mut in_flight), 0);
+        hot.peer_reqq.store(3, Ordering::Relaxed);
+        assert_eq!(pump(&mut in_flight), 1);
+        assert_eq!(in_flight.len(), 3);
+        assert!(in_flight
+            .keys()
+            .all(|&(idx, _)| priorities[idx as usize] == 1));
     }
 
     #[tokio::test]

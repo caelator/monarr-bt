@@ -29,6 +29,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/costs.rs"]
+mod costs;
+#[cfg(not(feature = "bt-public-discovery"))]
+#[path = "support/throughput.rs"]
+mod throughput;
+
 #[cfg(not(feature = "bt-public-discovery"))]
 #[derive(Debug, Clone)]
 struct RecordedAnnounce {
@@ -1295,12 +1301,30 @@ fn build_singlefile_torrent(
     for chunk in payload.chunks(piece_len) {
         pieces.extend_from_slice(&Sha1::digest(chunk));
     }
+    singlefile_from_hashes(
+        announce_url,
+        name,
+        payload.len(),
+        piece_len,
+        pieces,
+        is_private,
+    )
+}
+
+fn singlefile_from_hashes(
+    announce_url: &str,
+    name: &str,
+    length: usize,
+    piece_len: usize,
+    pieces: Vec<u8>,
+    is_private: bool,
+) -> (Vec<u8>, TorrentMetainfo) {
     let mut info = BTreeMap::new();
     info.insert(
         b"name".to_vec(),
         BencodeValue::Bytes(name.as_bytes().to_vec()),
     );
-    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(b"length".to_vec(), BencodeValue::Int(length as i64));
     info.insert(
         b"piece length".to_vec(),
         BencodeValue::Int(piece_len as i64),

@@ -107,6 +107,7 @@ bash scripts/bt_interop_lab/run_interop.sh
 ## Documentation
 
 - [`docs/README.md`](docs/README.md) — Detailed operator & MCP manual
+- [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — Local transfer benchmarks, optimization plan and ARM64 results
 - [`docs/TRACKER_COMPLIANCE.md`](docs/TRACKER_COMPLIANCE.md) — Private-tracker staff compliance dossier (`Monarr/0.2.0` / `-MN0200-`)
 - [`docs/WHITELIST_AUDIT.md`](docs/WHITELIST_AUDIT.md) — Whitelist audit specification
 - [`TRACKER_WHITELIST_PITCH.md`](TRACKER_WHITELIST_PITCH.md) — Concise tracker staff whitelisting summary

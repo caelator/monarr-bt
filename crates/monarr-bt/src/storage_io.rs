@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -26,6 +27,7 @@ const WRITE_QUEUE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const WRITE_WORKERS: usize = 8;
 const READ_WORKERS: usize = 8;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
+const RECHECK_CHUNK_BYTES: usize = 256 * 1024;
 const BLOCK_CACHE_SHARDS: usize = 16;
 const MOUNT_SPACE_CACHE_TTL: Duration = Duration::from_secs(15);
 const MOUNT_SPACE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2724,6 +2726,29 @@ impl DiskIoEngine {
         file_priorities: Option<Vec<TransferFilePriority>>,
         partfile: Option<(Arc<PartfileStore>, String)>,
     ) -> Result<Bytes> {
+        self.read_block_shared(
+            info_hash,
+            map,
+            piece,
+            begin,
+            len,
+            file_priorities.map(Arc::from),
+            partfile,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_block_shared(
+        &self,
+        info_hash: [u8; 20],
+        map: Arc<PieceMap>,
+        piece: u32,
+        begin: u32,
+        len: u32,
+        file_priorities: Option<Arc<[TransferFilePriority]>>,
+        partfile: Option<(Arc<PartfileStore>, String)>,
+    ) -> Result<Bytes> {
         let piece_sz = map
             .piece_size(piece)
             .ok_or_else(|| MonarrError::Storage(format!("invalid piece index {piece}")))?;
@@ -2803,7 +2828,6 @@ impl DiskIoEngine {
             let canon_root = map.canonical_save_root();
             let mut out = vec![0u8; key.len as usize];
             let mut pos = 0usize;
-            let mut full_piece_slices: Option<Vec<FileSlice>> = None;
             for slice in slices {
                 if map
                     .files
@@ -2820,35 +2844,22 @@ impl DiskIoEngine {
                     == Some(TransferFilePriority::DoNotDownload);
                 if skipped {
                     if let Some((ref pf_store, ref pf_hash)) = partfile {
-                        let fps = match full_piece_slices.as_ref() {
-                            Some(existing) => existing,
-                            None => {
-                                full_piece_slices = Some(map.map_piece_slice(piece, 0, piece_sz)?);
-                                match full_piece_slices.as_ref() {
-                                    Some(existing) => existing,
-                                    None => {
-                                        return Err(MonarrError::Storage(
-                                            "failed to map full piece slices".into(),
-                                        ));
-                                    }
-                                }
-                            }
+                        // A slot begins where this file first intersects the piece.
+                        // v2 pieces are file-relative, v1 pieces span the file list.
+                        let slice_base = if map.is_pure_v2 {
+                            map.v2_pieces[piece as usize].file_offset
+                        } else {
+                            (piece as u64 * map.piece_length)
+                                .saturating_sub(map.files[slice.file_idx].start_offset)
                         };
-                        let slice_base_off = fps
-                            .iter()
-                            .find(|fs| fs.file_idx == slice.file_idx)
-                            .map(|fs| fs.file_offset)
-                            .unwrap_or(slice.file_offset);
-                        let offset_in_slice =
-                            slice.file_offset.saturating_sub(slice_base_off) as usize;
-                        if let Some(buf) = pf_store.read_slice(
+                        let offset_in_slice = (slice.file_offset - slice_base) as usize;
+                        if pf_store.read_slice_into(
                             pf_hash,
                             piece,
                             slice.file_idx,
                             offset_in_slice,
-                            slice.len,
+                            &mut out[pos..pos + slice.len],
                         )? {
-                            out[pos..pos + slice.len].copy_from_slice(&buf);
                             pos += slice.len;
                             continue;
                         }
@@ -3112,6 +3123,8 @@ impl DiskIoEngine {
                     check_pos += slice.len;
                 }
 
+                // Borrow the verified bytes until the single durable index update.
+                let mut skipped_slices = Vec::new();
                 let mut pos = 0usize;
                 for slice in slices {
                     let is_padding = map
@@ -3127,13 +3140,8 @@ impl DiskIoEngine {
                         .and_then(|p| p.get(slice.file_idx).copied())
                         == Some(TransferFilePriority::DoNotDownload);
                     if skipped {
-                        if let Some((ref pf_store, ref pf_hash)) = partfile {
-                            pf_store.write_slice(
-                                pf_hash,
-                                piece,
-                                slice.file_idx,
-                                &data[pos..pos + slice.len],
-                            )?;
+                        if partfile.is_some() {
+                            skipped_slices.push((piece, slice.file_idx, &data[pos..pos + slice.len]));
                         }
                     } else {
                         let file = pool.get_or_open_with_canon(
@@ -3150,6 +3158,13 @@ impl DiskIoEngine {
                         write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
                     }
                     pos += slice.len;
+                }
+                if let Some((pf_store, pf_hash)) = &partfile {
+                    match skipped_slices.as_slice() {
+                        [] => {}
+                        &[(idx, file, bytes)] => pf_store.write_slice(pf_hash, idx, file, bytes)?,
+                        batch => pf_store.write_slices_batch(pf_hash, batch)?,
+                    }
                 }
                 // Invalidate any stale cached blocks for this `(info_hash, piece)` after writing.
                 cache.invalidate_piece(&info_hash, piece);
@@ -3374,7 +3389,12 @@ impl DiskIoEngine {
                 return Ok(bf);
             }
             let canon_root = map.canonical_save_root().map(Path::to_path_buf);
-            let mut buf = vec![0u8; 64 * 1024];
+            let chunk_len = if map.is_pure_v2 {
+                0
+            } else {
+                map.piece_length.min(RECHECK_CHUNK_BYTES as u64) as usize
+            };
+            let mut buf = vec![0u8; chunk_len];
             let mut v2_piece_buf: Vec<u8> = if map.is_pure_v2 {
                 Vec::with_capacity(map.piece_length.min(16 * 1024 * 1024) as usize)
             } else {
@@ -3460,10 +3480,13 @@ fn verify_piece_with_partfile_sync(
                 == Some(TransferFilePriority::DoNotDownload);
             if skipped {
                 if let Some((pf_store, pf_hash)) = partfile {
-                    if let Ok(Some(pf_bytes)) =
-                        pf_store.read_slice(pf_hash, piece_idx, slice.file_idx, 0, slice.len)
-                    {
-                        v2_piece_buf[pos..pos + slice.len].copy_from_slice(&pf_bytes);
+                    if let Ok(true) = pf_store.read_slice_into(
+                        pf_hash,
+                        piece_idx,
+                        slice.file_idx,
+                        0,
+                        &mut v2_piece_buf[pos..pos + slice.len],
+                    ) {
                         pos += slice.len;
                         continue;
                     }
@@ -3489,9 +3512,12 @@ fn verify_piece_with_partfile_sync(
             let Some(Some(f)) = open_files.get_mut(&slice.path) else {
                 return Ok(false);
             };
-            if f.seek(SeekFrom::Start(slice.file_offset)).is_err()
-                || f.read_exact(&mut v2_piece_buf[pos..pos + slice.len])
-                    .is_err()
+            if read_exact_at_file(
+                f,
+                slice.file_offset,
+                &mut v2_piece_buf[pos..pos + slice.len],
+            )
+            .is_err()
             {
                 return Ok(false);
             }
@@ -3534,11 +3560,15 @@ fn verify_piece_with_partfile_sync(
             == Some(TransferFilePriority::DoNotDownload);
         if skipped {
             if let Some((pf_store, pf_hash)) = partfile {
-                if let Ok(Some(pf_bytes)) =
-                    pf_store.read_slice(pf_hash, piece_idx, slice.file_idx, 0, slice.len)
+                if let Ok(Some((file, offset))) =
+                    pf_store.slice_reader(pf_hash, piece_idx, slice.file_idx, 0, slice.len)
                 {
-                    hasher.update(&pf_bytes);
-                    continue;
+                    // A short read must not feed a partial slice into the normal-file fallback.
+                    let mut candidate = hasher.clone();
+                    if hash_file_slice(&mut candidate, &file, offset, slice.len, buf, cancel)? {
+                        hasher = candidate;
+                        continue;
+                    }
                 }
             }
             if !slice.path.exists() {
@@ -3561,26 +3591,37 @@ fn verify_piece_with_partfile_sync(
         let Some(Some(f)) = open_files.get_mut(&slice.path) else {
             return Ok(false);
         };
-        if f.seek(SeekFrom::Start(slice.file_offset)).is_err() {
+        if !hash_file_slice(&mut hasher, f, slice.file_offset, slice.len, buf, cancel)? {
             return Ok(false);
-        }
-        let mut rem = slice.len;
-        while rem > 0 {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(MonarrError::Transfer {
-                    backend: "native_bt".into(),
-                    message: VERIFICATION_CANCELLED_MSG.into(),
-                });
-            }
-            let chunk = rem.min(buf.len());
-            if f.read_exact(&mut buf[..chunk]).is_err() {
-                return Ok(false);
-            }
-            hasher.update(&buf[..chunk]);
-            rem -= chunk;
         }
     }
     Ok(hasher.finalize().as_slice() == expected)
+}
+
+fn hash_file_slice(
+    hasher: &mut Sha1,
+    file: &File,
+    offset: u64,
+    len: usize,
+    buf: &mut [u8],
+    cancel: Option<&CancellationToken>,
+) -> Result<bool> {
+    let mut done = 0;
+    while done < len {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: VERIFICATION_CANCELLED_MSG.into(),
+            });
+        }
+        let chunk = (len - done).min(buf.len());
+        if read_exact_at_file(file, offset + done as u64, &mut buf[..chunk]).is_err() {
+            return Ok(false);
+        }
+        hasher.update(&buf[..chunk]);
+        done += chunk;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -4974,6 +5015,104 @@ mod tests {
         )
         .is_ok());
         drop(outside);
+    }
+
+    #[tokio::test]
+    async fn truncated_partfile_recheck_restarts_slice_from_ordinary_file() {
+        let dir = tempdir().unwrap();
+        let prefix = vec![0x31; 8192];
+        let tail = vec![0xa5; 512 * 1024 - prefix.len()];
+        let meta = make_multifile_metainfo(&prefix, &tail, 512 * 1024);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        for (file, data) in map.files.iter().zip([&prefix, &tail]) {
+            std::fs::create_dir_all(file.path.parent().unwrap()).unwrap();
+            std::fs::write(&file.path, data).unwrap();
+        }
+        let resume = dir.path().join("resume");
+        let pf = Arc::new(PartfileStore::new(resume.clone()));
+        pf.write_slice(&meta.info_hash_v1_hex, 0, 1, &tail).unwrap();
+        let partial = PartfileStore::parts_file_path(&resume, &meta.info_hash_v1_hex);
+        OpenOptions::new()
+            .write(true)
+            .open(partial)
+            .unwrap()
+            .set_len(RECHECK_CHUNK_BYTES as u64)
+            .unwrap();
+        let bits = DiskIoEngine::default()
+            .verify_bitfield_with_partfile(
+                map,
+                Some(vec![
+                    TransferFilePriority::Normal,
+                    TransferFilePriority::DoNotDownload,
+                ]),
+                Some((pf, meta.info_hash_v1_hex)),
+            )
+            .await
+            .unwrap();
+        assert!(bits.is_complete());
+    }
+
+    #[tokio::test]
+    async fn skipped_slices_share_a_durable_piece_commit_and_support_partial_uploads() {
+        let dir = tempdir().unwrap();
+        let bytes: Vec<u8> = (0..32_768).map(|i| (i % 251) as u8).collect();
+        // Piece 1 includes the tail of a skipped file, one wanted file, and
+        // another skipped file. Keep the same piece hashes when splitting file 2.
+        let mut meta = make_multifile_metainfo(&bytes[..20_480], &bytes[20_480..], 16_384);
+        meta.files[1].length = 4096;
+        meta.files.push(crate::metainfo::MetainfoFile {
+            relative_path: "last.bin".into(),
+            length: 8192,
+            is_padding: false,
+            pieces_root: None,
+        });
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::default();
+        let priorities = vec![
+            TransferFilePriority::DoNotDownload,
+            TransferFilePriority::Normal,
+            TransferFilePriority::DoNotDownload,
+        ];
+        let resume = dir.path().join("resume");
+        let store = Arc::new(PartfileStore::new(resume.clone()));
+        disk.write_verified_piece_with_partfile(
+            meta.info_hash_v1,
+            map.clone(),
+            1,
+            bytes[16_384..].to_vec(),
+            None,
+            None,
+            Some(priorities.clone()),
+            Some((store.clone(), meta.info_hash_v1_hex.clone())),
+        )
+        .await
+        .unwrap();
+        // Open a fresh reader before the original store's drop can flush anything.
+        let reopened = Arc::new(PartfileStore::new(resume));
+        let parts = (reopened, meta.info_hash_v1_hex.clone());
+        assert!(!map.files[0].path.exists() && !map.files[2].path.exists());
+        assert_eq!(
+            std::fs::read(&map.files[1].path).unwrap(),
+            bytes[20_480..24_576]
+        );
+        let block = disk
+            .read_block_with_partfile(
+                meta.info_hash_v1,
+                map.clone(),
+                1,
+                1024,
+                12_288,
+                Some(priorities.clone()),
+                Some(parts.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&block[..], &bytes[17_408..29_696]);
+        let bf = disk
+            .verify_bitfield_with_partfile(map, Some(priorities), Some(parts))
+            .await
+            .unwrap();
+        assert!(!bf.has(0) && bf.has(1));
     }
 
     #[tokio::test]

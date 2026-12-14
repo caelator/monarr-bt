@@ -71,8 +71,9 @@ reflink-copy = "0.1"
 zeroize = { version = "1", features = ["derive"] }
 ring = "0.17"
 blake3 = { version = "1", default-features = false, features = ["pure"] }
-sha1 = "0.10"
-sha2 = "0.10"
+# RustCrypto 0.11 selects ARM SHA and x86 SHA-NI when available, with a portable fallback.
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 hex = "0.4"
 base64 = "0.22"
 rand = "0.8"

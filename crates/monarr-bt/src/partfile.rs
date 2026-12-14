@@ -482,6 +482,43 @@ impl PartfileStore {
         offset_in_slice: usize,
         len: usize,
     ) -> Result<Option<Vec<u8>>> {
+        let Some((file, offset)) =
+            self.slice_reader(info_hash, piece_idx, file_idx, offset_in_slice, len)?
+        else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; len];
+        read_exact_at_file(&file, offset, &mut buf)?;
+        Ok(Some(buf))
+    }
+
+    /// Read directly into the upload or recheck buffer. A missing slot leaves it untouched.
+    pub(crate) fn read_slice_into(
+        &self,
+        info_hash: &str,
+        piece_idx: u32,
+        file_idx: usize,
+        offset_in_slice: usize,
+        out: &mut [u8],
+    ) -> Result<bool> {
+        let Some((file, offset)) =
+            self.slice_reader(info_hash, piece_idx, file_idx, offset_in_slice, out.len())?
+        else {
+            return Ok(false);
+        };
+        read_exact_at_file(&file, offset, out)?;
+        Ok(true)
+    }
+
+    // Validate before allocating or reading. Release the torrent lock before positional I/O.
+    pub(crate) fn slice_reader(
+        &self,
+        info_hash: &str,
+        piece_idx: u32,
+        file_idx: usize,
+        offset_in_slice: usize,
+        len: usize,
+    ) -> Result<Option<(Arc<File>, u64)>> {
         let key = crate::resume::validate_info_hash_hex(info_hash)?;
         let lock = self.torrent_lock(&key)?;
         let (slot, file) = {
@@ -513,14 +550,7 @@ impl PartfileStore {
             };
             (slot, file)
         };
-        // Per-torrent lock released before blocking positional `pread`.
-        let mut buf = vec![0u8; len];
-        read_exact_at_file(
-            &file,
-            slot.offset.saturating_add(offset_in_slice as u64),
-            &mut buf,
-        )?;
-        Ok(Some(buf))
+        Ok(Some((file, slot.offset + offset_in_slice as u64)))
     }
 
     pub fn has_slice(&self, info_hash: &str, piece_idx: u32, file_idx: usize) -> bool {

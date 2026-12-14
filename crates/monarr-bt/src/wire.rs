@@ -349,7 +349,7 @@ impl PeerMessage {
     }
 
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-        let mut scratch = BytesMut::with_capacity(32 * 1024);
+        let mut scratch = BytesMut::with_capacity(64);
         Self::read_from_buf(reader, &mut scratch).await
     }
 
@@ -368,24 +368,39 @@ impl PeerMessage {
                 "peer message length {len} exceeds safety bound"
             )));
         }
-        if scratch.capacity() < len {
-            scratch.reserve(len.max(32 * 1024));
-        }
-        scratch.resize(len, 0);
-        reader.read_exact(&mut scratch[..len]).await?;
+        // Read through the Piece header first. Control messages reuse the scratch
+        // buffer, while a queued Piece owns just its payload.
+        let prefix_len = len.min(9);
+        scratch.resize(prefix_len, 0);
+        reader.read_exact(&mut scratch[..]).await?;
         let msg_id = scratch[0];
         let parsed = if msg_id == 7 && len >= 9 {
             let index = u32::from_be_bytes(scratch[1..5].try_into().unwrap_or([0; 4]));
             let begin = u32::from_be_bytes(scratch[5..9].try_into().unwrap_or([0; 4]));
-            // Copy just the block payload (typically 16 KiB) into an exact-sized Bytes so
-            // queued Piece messages never pin the reusable reader scratch slab.
-            let block = Bytes::copy_from_slice(&scratch[9..len]);
+            let block_len = len - 9;
+            if block_len == 0 || block_len > 2 * BLOCK_SIZE as usize {
+                return Err(MonarrError::Parse(format!(
+                    "invalid Piece block length {block_len}"
+                )));
+            }
+            // Bound the reader even if the allocator provides excess capacity.
+            let mut payload = reader.take(block_len as u64);
+            let mut block = BytesMut::with_capacity(block_len);
+            while block.len() < block_len {
+                if payload.read_buf(&mut block).await? == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+            }
             Ok(Self::Piece {
                 index,
                 begin,
-                block,
+                block: block.freeze(),
             })
         } else {
+            if len > prefix_len {
+                scratch.resize(len, 0);
+                reader.read_exact(&mut scratch[prefix_len..]).await?;
+            }
             let body = &scratch[1..len];
             match msg_id {
                 0 if body.is_empty() => Ok(Self::Choke),
@@ -472,7 +487,7 @@ impl PeerMessage {
             }
         };
         if scratch.capacity() > 64 * 1024 {
-            *scratch = BytesMut::with_capacity(32 * 1024);
+            *scratch = BytesMut::with_capacity(64);
         } else {
             scratch.clear();
         }
@@ -621,7 +636,7 @@ mod tests {
         let cap_after_first = scratch.capacity();
         assert!(
             cap_after_first >= 32 * 1024,
-            "slab capacity must stay reusable after Piece split_to, got {cap_after_first}"
+            "slab capacity must stay reusable after Piece decoding, got {cap_after_first}"
         );
         let m2 = PeerMessage::read_from_buf(&mut reader, &mut scratch)
             .await
@@ -642,6 +657,48 @@ mod tests {
                 block: Bytes::from(b2),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn fragmented_piece_keeps_small_scratch_and_stops_at_frame_boundary() {
+        let piece = PeerMessage::Piece {
+            index: 7,
+            begin: BLOCK_SIZE,
+            block: Bytes::from(vec![0xA5; BLOCK_SIZE as usize]),
+        };
+        let mut wire = Vec::new();
+        piece.write_no_flush(&mut wire).await.unwrap();
+        let end = wire.len();
+        PeerMessage::Choke.write_no_flush(&mut wire).await.unwrap();
+        let mut reader = (&wire[..17]).chain(&wire[17..]);
+        let mut scratch = BytesMut::with_capacity(64);
+        let decoded = PeerMessage::read_from_buf(&mut reader, &mut scratch)
+            .await
+            .unwrap();
+        assert!(scratch.capacity() < BLOCK_SIZE as usize);
+        assert_eq!(
+            PeerMessage::read_from_buf(&mut reader, &mut scratch)
+                .await
+                .unwrap(),
+            PeerMessage::Choke
+        );
+        assert_eq!(decoded, piece);
+
+        let err = PeerMessage::read_from(&mut &wire[..end - 1])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+
+    #[tokio::test]
+    async fn invalid_piece_lengths_are_rejected_before_reading_payload() {
+        for block_len in [0, 2 * BLOCK_SIZE + 1] {
+            let mut header = [0u8; 13];
+            header[..4].copy_from_slice(&(9 + block_len).to_be_bytes());
+            header[4] = 7;
+            let err = PeerMessage::read_from(&mut &header[..]).await.unwrap_err();
+            assert!(matches!(err, MonarrError::Parse(_)));
+        }
     }
 
     #[tokio::test]
